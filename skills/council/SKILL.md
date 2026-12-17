@@ -81,6 +81,16 @@ Typed forms are few on purpose: `/council` alone means "recommend who to bring i
 3. **One guest by default.** In an Ask, a Back and forth or a Hand-off, call a second guest only when the user asks ("ask both"). For a decision that is expensive to undo you may suggest two in one line; do not start the second yourself, because it doubles the wait and the cost. The Loop is different: asking for the Loop is asking for its line-up, which you state before the review starts.
 4. Two guests never hand work to each other. Each answers you, and you compare. Disagreements are not settled by counting votes: facts are checked against the files, and taste or scope goes to the user.
 
+## Where delegated builds happen
+
+Read `delegate_workspace` from the `config` in `runner.py seats` (set with `runner.py setup --host <host> --delegate-workspace worktree|same|ask`). Unset means `worktree`.
+
+- `worktree` (default): pass `--write worktree`. The build gets its own git worktree outside the project, so several builds can run in parallel without touching each other or the user's tree.
+- `same`: `--write <project>` counts as the user's standing OK for the project tree. Say so in one line when you start. It is refused while another council round is writing there.
+- `ask`: ask the user each time which of the two they want.
+
+The user can override per request ("do it in place"). Gemini builds keep `--write auto`. Putting the result into the project, and removing old worktrees, still wait for the user's yes.
+
 ## Ask: the one-off, step by step
 
 1. **Say what you are doing in one line**, then start. For example: "Asking Gemini for its own read, no files" or "Codex is making its own version in a folder of its own". If you guessed the wrong kind, the user corrects you in a few words.
@@ -109,7 +119,7 @@ Typed forms are few on purpose: `/council` alone means "recommend who to bring i
    The script saves everything in one run folder and prints one line of JSON. What the guest gets depends on the kind of round:
 
    - **A read round (no `--write`) cannot change anything.** The guest can read the project and research on the web, and cannot write. It runs without the user's connectors and MCP servers, so it has nothing it could send, post or change. The user's hooks are off for `codex` and `claude`; `gemini` has no switch for plugin hooks, so use another seat when a run must be hook-free.
-   - **A write round (`--write`) can write only in that folder**, in one of three setups, reported as `guest_setup`:
+   - **A write round (`--write`) can write only in that folder** (a folder you name, `auto` for a new one outside every project, or `worktree`, see "Where delegated builds happen"), in one of three setups, reported as `guest_setup`:
      - `standard`, the default: what a build needs, with none of the user's connectors. For `codex` that is its sandboxed shell with network and temp folders; `claude` and `gemini` get their file tools.
      - `own` uses the user's own setup for that tool, including connectors. This requires a saved opt-in or explicit authorization to use `--own` for that round.
      - `locked` (`--locked`): file tools only. (`codex` keeps its sandboxed shell, with no network and no temp folders.) A conversation that had a locked or standard write round stays that way on later rounds; only `--own` widens it.
