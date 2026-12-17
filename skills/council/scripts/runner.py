@@ -607,7 +607,7 @@ def parse_result(provider: str, mode: str, run_dir: Path, expected_session=None)
             raise RunError(f"{provider} did not finish successfully: {got['error']}")
         session = got["session_id"]
         try:
-            value = seats_new.extract_review(got["text"])
+            value = seats_new.extract_review(got["text"], validate_review)
         except ValueError:
             raise InvalidReview("No structured review in the reply.", session) from None
         metadata = {"usage": got["usage"], "observed_models": [got["model"]] if got["model"] else [],

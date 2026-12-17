@@ -108,18 +108,72 @@ def escaping_symlinks(folder):
     return found
 
 
-def extract_review(text):
-    """The last JSON object in a reply that has a "verdict". json.JSONDecoder.raw_decode handles
-    strings containing braces; every '{' is tried from the end and the first dict that parses wins."""
-    decoder = json.JSONDecoder()
-    for start in reversed([m.start() for m in re.finditer(r"\{", text)]):
+REPLY_SCAN_LIMIT = 256 * 1024     # only the end of a reply is searched for the review
+_DECODE_ATTEMPTS = 1000           # failed starts tried before giving up; keeps a hostile reply linear
+
+
+def _loads(text):
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _is_review(value):
+    return isinstance(value, dict) and "verdict" in value
+
+
+def extract_review(text, valid=None):
+    """The one review object in a reply. These CLIs have no schema flag, so the reply is searched.
+
+    The whole reply (a code fence around it removed) is tried first. Otherwise every top-level JSON
+    object with a "verdict" in the last 256 KB is a candidate, and exactly one may pass `valid` (a
+    callable that raises when the review is not valid; None accepts any): a guest that quotes a verdict
+    object from the repository next to its own review cannot pick which one counts. When no candidate
+    passes but there is only one, that one is returned so the caller can say what is wrong with it.
+    Deep nesting and brace floods raise ValueError like any other reply without a review.
+    """
+    text = (text or "")[-REPLY_SCAN_LIMIT:]
+
+    def passes(value):
+        if valid is None:
+            return True
         try:
-            value, _ = decoder.raw_decode(text, start)
-        except ValueError:
+            valid(value)
+            return True
+        except Exception:      # the validator's own error type; any failure means "not a valid review"
+            return False
+
+    whole = text.strip()
+    if whole.startswith("```"):
+        whole = re.sub(r"^```[A-Za-z0-9_-]*[ \t]*\n?", "", whole)
+        whole = re.sub(r"\n?```\s*$", "", whole).strip()
+    value = _loads(whole)
+    if _is_review(value) and passes(value):
+        return value
+    decoder, found, pos, attempts = json.JSONDecoder(), [], 0, 0
+    while attempts < _DECODE_ATTEMPTS:
+        start = text.find("{", pos)
+        if start < 0:
+            break
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            attempts += 1
+            pos = start + 1
             continue
-        if isinstance(value, dict) and "verdict" in value:
-            return value
-    raise ValueError("no JSON review object in the reply")
+        pos = end                      # the inside of a parsed object is not a separate candidate
+        if _is_review(value):
+            found.append(value)
+    good = [v for v in found if passes(v)]
+    if len(good) == 1:
+        return good[0]
+    if len(good) > 1:
+        raise ValueError(f"more than one valid review object in the reply ({len(good)}); reply with only one")
+    if len(found) == 1:
+        return found[0]
+    raise ValueError("no JSON review object in the reply" if not found else
+                     f"none of the {len(found)} JSON objects with a verdict is a valid review")
 
 
 def _events(stream):

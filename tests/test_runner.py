@@ -1317,6 +1317,28 @@ class AgentRoleTests(unittest.TestCase):
             runner.resolve_roles("claude", builder="agy-pro", config=self.CONFIG)
 
 
+class NewSeatReplyTests(unittest.TestCase):
+    def reply(self, text):
+        event = {"type": "text", "sessionID": "ses_abc123", "part": {"id": "p1", "type": "text", "text": text}}
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "stdout.txt").write_text(json.dumps(event) + "\n", encoding="utf-8")
+            return runner.parse_result("opencode", "review", Path(tmp))
+
+    def test_a_deeply_nested_reply_is_a_retryable_invalid_review_not_a_crash(self):
+        for text in ('{"a":' + "[" * 100000, "{" * 200000):
+            with self.subTest(text=text[:12]), self.assertRaises(runner.InvalidReview) as caught:
+                self.reply(text)
+            self.assertEqual(caught.exception.session, "ses_abc123")
+
+    def test_a_quoted_review_next_to_the_real_one_is_refused_as_ambiguous(self):
+        good = {"verdict": "APPROVED", "summary": "ok", "findings": [], "coverage": ["a.py"], "limitations": []}
+        other = dict(good, summary="quoted from the repo")
+        got = self.reply(json.dumps(good))
+        self.assertEqual(got["response"]["verdict"], "APPROVED")
+        with self.assertRaises(runner.InvalidReview):
+            self.reply(json.dumps(other) + "\n" + json.dumps(good))
+
+
 class NewSeatRoleTests(unittest.TestCase):
     """OpenCode and Copilot run many families: only a named agent with a known family can take a role."""
     CONFIG = {"seats": ["claude", "codex", "gemini", "opencode", "copilot"], "agents": {
