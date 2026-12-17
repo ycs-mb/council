@@ -914,9 +914,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(roles["same_family"], ["reviewer", "inspector"])
 
     def test_same_family_is_only_allowed_when_the_user_saved_it(self):
-        with self.assertRaisesRegex(runner.RunError, "must be another provider"):
+        with self.assertRaisesRegex(runner.RunError, "must be another model family"):
             runner.resolve_roles("claude", "claude")
-        with self.assertRaisesRegex(runner.RunError, "different provider from the builder"):
+        with self.assertRaisesRegex(runner.RunError, "different model family from the builder"):
             runner.resolve_roles("claude", inspector="claude")
         three = {"seats": ["claude", "codex", "gemini"], "default_guest": {"claude": "claude"}}
         roles = runner.resolve_roles("claude", config=three)
@@ -1019,6 +1019,34 @@ class RunnerTests(unittest.TestCase):
         shim.write_text("@echo off")
         with self.assertRaises(runner.RunError):
             runner.cli_prefix("gemini", str(shim))
+
+
+class AgentRoleTests(unittest.TestCase):
+    CONFIG = {"seats": ["claude", "codex", "gemini"], "agents": {
+        "opus": {"seat": "claude", "model": "opus"},
+        "codex-fast": {"seat": "codex", "model": "gpt-6-luna"},
+        "agy-pro": {"seat": "gemini", "model": "gemini-pro"},
+    }}
+
+    def test_agent_names_are_accepted_for_every_role(self):
+        roles = runner.resolve_roles("claude", reviewer="agy-pro", builder="claude",
+                                     inspector="codex-fast", config=self.CONFIG)
+        self.assertEqual((roles["reviewer"], roles["builder"], roles["inspector"]),
+                         ("agy-pro", "claude", "codex-fast"))
+        self.assertNotIn("same_family", roles)
+
+    def test_same_family_agent_as_reviewer_is_refused_without_same_family_setup(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="opus", config=self.CONFIG)
+
+    def test_inspector_of_builders_family_is_refused(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="agy-pro", builder="codex-fast",
+                                 inspector="codex", config=self.CONFIG)
+
+    def test_unknown_name_is_a_runerror(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="ghost", config=self.CONFIG)
 
 
 if __name__ == "__main__":

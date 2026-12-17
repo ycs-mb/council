@@ -187,6 +187,19 @@ def saved_guest(config: dict, host: str | None) -> str | None:
 def resolve_roles(host: str, reviewer: str | None = None, builder: str | None = None,
                   inspector: str | None = None, config: dict | None = None) -> dict:
     config = config or {}
+
+    def family(name: str) -> str:
+        try:
+            return roster.resolve(name, config)["family"]
+        except KeyError:
+            raise RunError(f"Unknown seat or agent '{name}'. `runner.py agents` lists them.") from None
+
+    def seat(name: str) -> str:
+        return roster.resolve(name, config)["seat"]
+
+    for named in (reviewer, builder, inspector):
+        if named:
+            family(named)
     seats = configured_seats(config, host)
     # One usable family can work in a separate session.
     same_family = saved_guest(config, host) == host
@@ -197,29 +210,30 @@ def resolve_roles(host: str, reviewer: str | None = None, builder: str | None = 
         reviewer = saved_guest(config, host) or next(iter(others), None)
         if not reviewer:
             raise RunError("No other provider is set up to review. Run setup, or name one with --reviewer.")
-    if reviewer == host and not same_family:
-        raise RunError("The plan reviewer must be another provider. Change the host to swap roles, or run "
+    if family(reviewer) == family(host) and not same_family:
+        raise RunError("The plan reviewer must be another model family. Change the host to swap roles, or run "
                        "setup with the host's own family as the default guest to use a fresh copy of it.")
     builder = builder or host
-    if builder == "gemini" and host != "gemini":
+    if seat(builder) == "gemini" and host != "gemini":
         raise RunError("Gemini cannot be a delegated builder through this runner. Let the host or another "
                        "provider build, or use the hand-off level (ask.py).")
     if not inspector:
         # Whoever built it never grades it. Prefer a family that neither planned nor reviewed,
         # then one that is not the host, then any other seat.
-        others = [p for p in seats if p != builder]
-        cold = [p for p in others if p not in (host, reviewer)]
-        inspector = next(iter(cold or [p for p in others if p != host] or others), None)
+        others = [p for p in seats if family(p) != family(builder)]
+        cold = [p for p in others if family(p) not in (family(host), family(reviewer))]
+        inspector = next(iter(cold or [p for p in others if family(p) != family(host)] or others), None)
         if not inspector and same_family:
             inspector = builder     # no other family at all: a fresh copy that saw none of the build
-    if not inspector or (inspector == builder and not same_family):
-        raise RunError("The inspector must be a different provider from the builder.")
+    if not inspector or (family(inspector) == family(builder) and not same_family):
+        raise RunError("The inspector must be a different model family from the builder.")
     roles = {"host": host, "planner": host, "reviewer": reviewer,
              "builder": builder, "inspector": inspector}
-    if reviewer == host or inspector == builder:
+    same = [role for role, hit in (("reviewer", family(reviewer) == family(host)),
+                                   ("inspector", family(inspector) == family(builder))) if hit]
+    if same:
         # Say it wherever the roles are shown: this is a second look, not an outside view.
-        roles["same_family"] = [role for role, same in (("reviewer", reviewer == host),
-                                                        ("inspector", inspector == builder)) if same]
+        roles["same_family"] = same
     return roles
 
 
