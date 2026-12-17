@@ -1,5 +1,6 @@
 """Git worktrees for delegated builds: one per build, outside the project, never committed by a guest."""
 from datetime import datetime, timedelta
+import functools
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,18 @@ def tampered(wt: dict) -> str | None:
     return _problem(path, _admin_for(_common_dir(Path(wt["repo"])), path))
 
 
+def discard(wt: dict) -> str | None:
+    """Remove a worktree this process made a moment ago, before any guest used it. Plain
+    `git worktree remove` and `git branch -d`, so git refuses (and this says why) if it holds
+    anything, such as files copied in by --with-uncommitted. None means it is gone."""
+    try:
+        _git(Path(wt["repo"]), "-c", "status.showUntrackedFiles=all", "worktree", "remove", wt["path"])
+        _git(Path(wt["repo"]), "branch", "-d", wt["branch"])
+    except WorktreeError as e:
+        return str(e)
+    return None
+
+
 def create(repo, *, agent: str, label: str, with_uncommitted: bool = False, planned: dict | None = None) -> dict:
     planned = planned or plan(repo, agent=agent, label=label)
     repo, path, branch, base = Path(planned["repo"]), Path(planned["path"]), planned["branch"], planned["base"]
@@ -72,8 +85,17 @@ def create(repo, *, agent: str, label: str, with_uncommitted: bool = False, plan
             src, dest = repo / name, path / name
             if src.is_symlink():
                 target = os.readlink(src)
-                if not (src.parent / target).resolve().is_relative_to(repo):
-                    skipped.append({"path": name, "reason": "symlink points outside the project"})
+                # Only links that stay inside the worktree and away from .git: an absolute link would
+                # lead the guest straight back into the project and its git folder.
+                if os.path.isabs(target):
+                    skipped.append({"path": name, "reason": "absolute symlink"})
+                    continue
+                inside = Path(os.path.normpath(dest.parent / target))
+                if not inside.is_relative_to(path):
+                    skipped.append({"path": name, "reason": "symlink escapes the worktree"})
+                    continue
+                if inside.relative_to(path).parts[:1] == (".git",):
+                    skipped.append({"path": name, "reason": "symlink points at .git"})
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.unlink(missing_ok=True)
@@ -149,11 +171,20 @@ def _problem(path: Path, admin: Path | None) -> str | None:
     return None
 
 
-def _dirty(repo: Path, path: Path, admin: Path) -> bool:
+@functools.lru_cache(maxsize=1)
+def _git_version() -> tuple:
+    m = re.search(r"(\d+)\.(\d+)", subprocess.run(["git", "--version"], capture_output=True, text=True).stdout)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def _dirty(repo: Path, path: Path, admin: Path, head: str | None = None) -> bool:
     """Anything at all that is not the committed tree: modified, untracked (whatever the user's
     status.showUntrackedFiles says) and ignored files. Run against the real admin folder, with the
     settings a guest could otherwise influence switched off."""
-    out = _git(repo, f"--git-dir={admin}", f"--work-tree={path}",
+    # From git 2.40 the attributes are read from the committed tree, so a .gitattributes the guest
+    # wrote cannot select one of the user's configured filters (lfs, say) for its own files.
+    attrs = [f"--attr-source={head}"] if head and _git_version() >= (2, 40) else []
+    out = _git(repo, f"--git-dir={admin}", f"--work-tree={path}", *attrs,
                "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
                "-c", f"core.attributesFile={os.devnull}",
                "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all")
@@ -188,7 +219,7 @@ def listing(repo) -> list[dict]:
             problem = _problem(path, admin)
             merged = subprocess.run(["git", "merge-base", "--is-ancestor", entry.get("HEAD", ""), current],
                                     cwd=repo, capture_output=True).returncode == 0
-            dirty = None if problem or not path.is_dir() else _dirty(repo, path, admin)
+            dirty = None if problem or not path.is_dir() else _dirty(repo, path, admin, entry.get("HEAD"))
             found.append({"path": str(path), "branch": branch, "head": entry.get("HEAD"),
                           "admin": str(admin) if admin else None, "council": _is_council(admin, path, branch),
                           "merged": merged, "dirty": dirty, "tampered": bool(problem), "problem": problem,
@@ -235,10 +266,11 @@ def prune(repo, *, yes: bool) -> dict:
         path, admin = Path(w["path"]), Path(w["admin"])
         try:
             # Checked again just before removing: the verdict above is a moment old.
-            if _problem(path, admin) or _dirty(repo, path, admin):
+            if _problem(path, admin) or _dirty(repo, path, admin, w["head"]):
                 skipped.append({"path": w["path"], "reason": "changed while pruning"})
                 continue
-            _git(repo, "worktree", "remove", w["path"])       # git refuses a dirty tree; never --force
+            # git refuses a dirty tree (never --force); its own clean check must see untracked files too
+            _git(repo, "-c", "status.showUntrackedFiles=all", "worktree", "remove", w["path"])
         except WorktreeError as e:
             failed.append({"path": w["path"], "error": str(e)})
             continue

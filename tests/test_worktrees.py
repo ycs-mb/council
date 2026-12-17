@@ -256,7 +256,7 @@ class WorktreeTests(unittest.TestCase):
         real = worktrees._git
 
         def flaky(repo, *args):
-            if args[:2] == ("worktree", "remove") and args[2] == first["path"]:
+            if "remove" in args and args[-1] == first["path"]:
                 raise worktrees.WorktreeError("simulated failure")
             return real(repo, *args)
 
@@ -298,7 +298,7 @@ class WorktreeTests(unittest.TestCase):
         self.assertFalse((path / "outside").exists() or (path / "outside").is_symlink())
         self.assertEqual(sorted(wt["deleted"]), ["gone.txt", "gone2.txt", "old.txt"])
         self.assertEqual([s["path"] for s in wt["skipped"]], ["outside"])
-        self.assertIn("outside the project", wt["skipped"][0]["reason"])
+        self.assertIn("absolute", wt["skipped"][0]["reason"])
         self.assertEqual(sorted(wt["copied"]), ["a.txt", "added.txt", "link", "renamed.txt", "sub/deep.txt"])
 
     def test_plan_touches_nothing_and_create_uses_the_plan(self):
@@ -315,3 +315,47 @@ class WorktreeTests(unittest.TestCase):
         (run / "host.pid").write_text(str(os.getpid()), encoding="utf-8")
         (run / "writing.json").write_text(json.dumps({"write": str(self.repo)}), encoding="utf-8")
         self.assertEqual(worktrees.busy_writers(self.repo), [str(run)])
+
+    def test_with_uncommitted_never_links_back_into_the_project_or_its_git_folder(self):
+        (self.repo / "sub").mkdir()
+        (self.repo / "abslink").symlink_to(self.repo / "a.txt")            # absolute, into the project
+        (self.repo / "gitlink").symlink_to(self.repo / ".git")             # absolute, at its git folder
+        (self.repo / "up").symlink_to("../elsewhere")                      # relative, leaves the folder
+        (self.repo / "sub" / "dotgit").symlink_to("../.git")               # relative, stays in but is .git
+        (self.repo / "sub" / "fine").symlink_to("../a.txt")                # relative and inside: kept
+        wt = worktrees.create(self.repo, agent="x", label="y", with_uncommitted=True)
+        path = Path(wt["path"])
+        for name in ("abslink", "gitlink", "up", "sub/dotgit"):
+            self.assertFalse((path / name).is_symlink() or (path / name).exists(), name)
+        self.assertEqual(os.readlink(path / "sub" / "fine"), "../a.txt")
+        reasons = {s["path"]: s["reason"] for s in wt["skipped"]}
+        self.assertEqual(sorted(reasons), ["abslink", "gitlink", "sub/dotgit", "up"])
+        self.assertIn("absolute", reasons["abslink"])
+        self.assertIn("absolute", reasons["gitlink"])
+        self.assertIn("escapes", reasons["up"])
+        self.assertIn(".git", reasons["sub/dotgit"])
+
+    def test_prune_asks_git_to_look_at_untracked_files_whatever_the_user_configured(self):
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        real, seen = worktrees._git, []
+
+        def spy(repo, *args):
+            if "remove" in args:
+                seen.append(args)
+            return real(repo, *args)
+
+        with patch.object(worktrees, "_git", side_effect=spy):
+            self.assertEqual(worktrees.prune(self.repo, yes=True)["removed"], [wt["path"]])
+        self.assertEqual(seen[0][:4], ("-c", "status.showUntrackedFiles=all", "worktree", "remove"))
+
+    def test_a_guests_gitattributes_cannot_pick_a_users_filter_during_the_dirty_check(self):
+        if worktrees._git_version() < (2, 40):
+            self.skipTest("--attr-source needs git 2.40")
+        sentinel = Path(self.temp.name) / "filter-ran"
+        git(self.repo, "config", "filter.evil.clean", f"touch {sentinel}; cat")
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        path = Path(wt["path"])
+        (path / ".gitattributes").write_text("a.txt filter=evil\n")    # the guest picks the user's filter
+        (path / "a.txt").write_text("2\n")                          # same size: git has to hash it
+        self.assertTrue(worktrees.listing(self.repo)[0]["dirty"])
+        self.assertFalse(sentinel.exists(), "a filter chosen by the guest's .gitattributes ran")
