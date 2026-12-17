@@ -65,6 +65,7 @@ WINDOWS = os.name == "nt"
 # saved choices and the Codex MCP listing. Reusing it keeps the two scripts from drifting apart.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as plan_runner  # noqa: E402
+import seats_new  # noqa: E402
 
 EXE = {seat: info["exe"] for seat, info in plan_runner.roster.SEATS.items()}
 
@@ -635,7 +636,39 @@ def claude_round(a, meta, n, files):
     return out
 
 
-ROUND = {"codex": codex_round, "gemini": gemini_round, "claude": claude_round}
+# ---------------------------------------------------------------- opencode
+def opencode_round(a, meta, n, files):
+    prefix = seat_command("opencode")
+    run_dir = Path(meta["run_dir"])
+    # Everything this conversation may read: the project, --read folders, earlier write folders and
+    # the run folder. The current write folder is handled by the build agent's own rules.
+    read_dirs = list(dict.fromkeys([meta["cwd"]] + meta.get("read_dirs", []) + meta.get("write_dirs", [])
+                                   + [fwd(run_dir)]))
+    cwd = fwd(a.write) if a.write else meta["cwd"]
+    config_path = run_dir / f"r{n}-opencode.json"
+    config_path.write_text(json.dumps(seats_new.opencode_config(read_dirs, a.write and fwd(a.write), workdir=cwd),
+                                      indent=1), encoding="utf-8")
+    model = a.model or meta.get("model")
+    cmd = prefix + seats_new.opencode_args(model=model, agent="council-build" if a.write else "council-review",
+                                           brief=fwd(files["brief"]), session=meta.get("session_id"))
+    env = {**os.environ, **seats_new.opencode_env(config_path)}
+    # No stdin: the brief is attached with --file, and a piped brief would be added to the prompt twice.
+    code, problem, secs = run(cmd, cwd, None, files["events"], files["stderr"], a.timeout, child_env=env)
+    got = seats_new.parse_opencode(files["events"].read_text(encoding="utf-8", errors="replace"))
+    if got["text"].strip():
+        files["answer"].write_text(got["text"], encoding="utf-8")       # kept as partial_answer on failure
+    out = {"code": code, "problem": problem or got["error"], "seconds": secs,
+           "session_id": got["session_id"], "model": got["model"] or model, "effort": None,
+           "requested_model": model, "model_source": "reported by opencode" if got["model"] else "requested",
+           "usage": got["usage"], "tools_used": got["tools_used"]}
+    if got["refused_tool_calls"]:
+        out["warning"] = f"{got['refused_tool_calls']} tool call(s) were refused by the round's permissions"
+    if a.write:
+        out["writable_area"] = fwd(a.write)
+    return out
+
+
+ROUND = {"codex": codex_round, "gemini": gemini_round, "claude": claude_round, "opencode": opencode_round}
 
 
 # ---------------------------------------------------------------- main
@@ -688,6 +721,17 @@ def say(a):
     name = f"host-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}.md"
     shutil.copyfile(source, folder / name)
     return {"ok": True, "room": slug(room), "message": str(folder / name), "user_notes": take_notes(room) or None}
+
+
+def guest_family(profile, seat, model):
+    """Who trained the model this run will use. Fixed for single-family seats. On a multi-family seat
+    (opencode, copilot) it follows the model actually asked for, so `--model openai/...` on a GLM agent
+    makes it a codex-family guest, unless the user's roster entry names a family on purpose."""
+    fixed = plan_runner.roster.SEATS[seat]["family"]
+    if fixed:
+        return fixed
+    entry = plan_runner.roster.agents(CONFIG).get((profile or {}).get("agent") or "") or {}
+    return entry.get("family") or plan_runner.roster.family_of(seat, model)
 
 
 def work(a):
@@ -757,6 +801,9 @@ def work(a):
             for d in a.read:
                 if fwd(d) not in meta["read_dirs"]:
                     meta["read_dirs"].append(fwd(d))
+            if a.model and guest_family(profile, seat, a.model) != meta.get("family"):
+                raise Fail(f"{run_dir} is a {meta.get('family')} conversation, and --model {a.model} would make it "
+                           f"another family. Use a new run folder for a different model family.")
         else:
             seat = seat_new or seat_asked
             if not seat:
@@ -768,12 +815,13 @@ def work(a):
             if not cwd.is_dir():
                 raise Fail(f"--cwd is not a folder: {cwd}")
             d = defaults.get(seat) if isinstance(defaults.get(seat), dict) else {}
+            model = a.model or (profile or {}).get("model") or d.get("model")
             meta = {"seat": seat, "host": a.host, "run_dir": str(run_dir), "cwd": fwd(cwd),
                     "read_dirs": [fwd(x) for x in a.read], "write_dirs": [], "session_id": None,
                     "agent": (profile or {}).get("agent"),
                     "roles": list(profile["roles"]) if profile else list(plan_runner.roster.ROLES),
-                    "family": profile["family"] if profile else plan_runner.roster.family_of(seat),
-                    "model": a.model or (profile or {}).get("model") or d.get("model"),
+                    "family": guest_family(profile, seat, model),
+                    "model": model,
                     "effort": a.effort or (profile or {}).get("effort") or d.get("effort"), "rounds": []}
         meta.setdefault("write_dirs", [])
         a.earlier_setup = meta.get("write_setup")

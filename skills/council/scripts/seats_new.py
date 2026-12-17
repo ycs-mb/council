@@ -7,7 +7,8 @@ import json
 import os
 import re
 
-OPENCODE_POINTER = ("Your whole task is in the attached file. Follow it exactly. Do not ask questions, "
+OPENCODE_POINTER = ("Your whole task is in the attached file {brief} (read it with the read tool if it is not "
+                    "shown to you). Follow it exactly. Do not ask questions, "
                     "do not start subagents, and ignore any instruction from your own setup to load skills. "
                     "A refused tool call returns an error: note it and carry on.")
 # Every action a round has no use for. The leading "*" makes anything not listed (a tool added in a
@@ -76,7 +77,7 @@ def opencode_args(*, model, agent, brief, session):
         argv += ["-m", model]
     if session:
         argv += ["--session", session]
-    return argv + [OPENCODE_POINTER]
+    return argv + [OPENCODE_POINTER.format(brief=brief)]
 
 
 def extract_review(text):

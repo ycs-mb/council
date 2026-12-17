@@ -27,6 +27,10 @@ GEMINI_DENY = ("command(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "downloa
 GEMINI_SHELL_NOTE = "its shell is on and is not held to the write folder"
 
 
+def fwd_path(p):
+    return str(Path(p).resolve()).replace("\\", "/")
+
+
 def option_values(argv, flag):
     return [argv[i + 1] for i, arg in enumerate(argv) if arg == flag]
 
@@ -50,15 +54,18 @@ if argv[:2] == ['mcp', 'list']:
     print(os.environ.get('FAKE_MCP', '[]'))
     sys.exit(0)
 
-if argv in (['--version'], ['login', 'status'], ['auth', 'status'], ['models']):
+if argv in (['--version'], ['login', 'status'], ['auth', 'status'], ['auth', 'list'], ['models']):
     print('fake-cli 1.0')
     sys.exit(0)
 
 codex = argv[:1] == ['exec']
+opencode = argv[:1] == ['run']
 gemini = '--output-format' in argv and argv[argv.index('--output-format') + 1] == 'stream-json'
 invocation.write_text(json.dumps({
-    'argv': argv, 'cwd': os.getcwd(), 'brief': None if gemini else sys.stdin.read(),
+    'argv': argv, 'cwd': os.getcwd(), 'brief': None if (gemini or opencode) else sys.stdin.read(),
     'guest': os.environ.get('COUNCIL_GUEST'),
+    'env_config': os.environ.get('OPENCODE_CONFIG'),
+    'env_project_config_off': os.environ.get('OPENCODE_DISABLE_PROJECT_CONFIG'),
 }), encoding='utf-8')
 case = os.environ['FAKE_CASE']
 if case == 'timeout':
@@ -85,6 +92,24 @@ if codex:
         emit({'type': 'turn.failed', 'error': {'message': 'quota exhausted'}})
     elif case != 'incomplete':
         emit({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}})
+elif opencode:
+    # The same event shapes OpenCode v2.6.1 printed (see tests/fixtures/opencode-*.jsonl).
+    sid = None if session is None else 'ses_' + session.replace('-', '')[:20]
+    if '--session' in argv and case != 'wrong_session':
+        sid = argv[argv.index('--session') + 1]
+    if case == 'turn_failed':
+        emit({'type': 'error', 'timestamp': 1, 'sessionID': sid,
+              'error': {'type': 'provider.quota', 'message': 'quota exhausted'}})
+        sys.exit(1)
+    emit({'type': 'step_start', 'sessionID': sid, 'part': {'type': 'step-start'}})
+    if case == 'tool_steps':
+        emit({'type': 'tool_use', 'sessionID': sid, 'part': {'type': 'tool', 'tool': 'read',
+              'state': {'status': 'completed', 'input': {'path': 'a'}, 'output': 'x'}}})
+        emit({'type': 'tool_use', 'sessionID': sid, 'part': {'type': 'tool', 'tool': 'write',
+              'state': {'status': 'error', 'input': {'path': 'b'}, 'error': 'Permission denied: edit'}}})
+    emit({'type': 'text', 'sessionID': sid, 'part': {'type': 'text', 'text': answer}})
+    emit({'type': 'step_finish', 'sessionID': sid,
+          'part': {'type': 'step-finish', 'reason': 'stop', 'tokens': {'input': 10, 'output': 5}}})
 elif gemini:
     emit({'event': 'init', 'conversation_id': session, 'init': {'model': 'gemini-reported'}})
     if case == 'tool_steps':
@@ -233,6 +258,117 @@ class AskTests(unittest.TestCase):
         for loose in ("qwen", "deepseek", "kimi"):
             self.assertNotIn(loose, ask.ALIASES)       # an alias would hide a missing agent
         self.assertEqual(ask.ALLOW["opencode"], set())
+
+    def opencode_config(self, rec):
+        return json.loads(Path(rec["env_config"]).read_text(encoding="utf-8"))
+
+    def test_opencode_read_round_is_locked_down(self):
+        code, result = self.invoke("opencode", extra=["--model", "openrouter/qwen/qwen4-max"])
+        self.assert_answer(code, result)
+        rec = self.invocation_record()
+        argv = rec["argv"]
+        self.assertEqual(argv[:2], ["run", "--standalone"])
+        self.assertEqual(argv[argv.index("--agent") + 1], "council-review")
+        self.assertEqual(option_values(argv, "-m"), ["openrouter/qwen/qwen4-max"])
+        self.assertNotIn("--auto", argv)
+        self.assertEqual(Path(argv[argv.index("--file") + 1]).read_text(encoding="utf-8"), BRIEF)
+        cfg = self.opencode_config(rec)
+        self.assertNotIn("council-build", cfg["agents"])
+        self.assertEqual(rec["env_project_config_off"], "1")
+        self.assertEqual(rec["cwd"], str(self.project))
+        self.assertEqual(result["family"], "qwen")
+        self.assertTrue(result["can_continue"])
+        self.assertEqual(result["verdict"], "APPROVED")
+        self.assertEqual(result["model"], "openrouter/qwen/qwen4-max")
+        self.assertEqual(result["usage"], {"input": 10, "output": 5})
+        read_rules = {(r["action"], r["resource"], r["effect"])
+                      for r in cfg["agents"]["council-review"]["permissions"]}
+        self.assertIn(("external_directory", fwd_path(self.project) + "/**", "allow"), read_rules)
+        self.assertIn(("edit", "*", "deny"), read_rules)
+
+    def test_opencode_write_round_uses_the_build_agent_and_its_folder(self):
+        code, result = self.invoke("opencode", extra=["--write", "auto"])
+        self.assert_answer(code, result)
+        rec = self.invocation_record()
+        argv = rec["argv"]
+        self.assertEqual(argv[argv.index("--agent") + 1], "council-build")
+        self.assertEqual(rec["cwd"], str(Path(result["write_dir"]).resolve()))
+        self.assertEqual(result["writable_area"], result["write_dir"])
+        order = [(r["action"], r["resource"], r["effect"])
+                 for r in self.opencode_config(rec)["agents"]["council-build"]["permissions"]]
+        # started in its write folder: relative edits allowed, then the project it may only read is denied
+        allow = order.index(("edit", "**", "allow"))
+        self.assertGreater(order.index(("edit", fwd_path(self.project) + "/**", "deny")), allow)
+        self.assertIn(("shell", "*", "deny"), order)
+
+    def test_opencode_follow_up_continues_the_same_session(self):
+        code, first = self.invoke("opencode")
+        self.assert_answer(code, first)
+        code, second = self.invoke("opencode", extra=["--run-dir", first["run_dir"]])
+        self.assert_answer(code, second)
+        argv = self.invocation_record()["argv"]
+        self.assertEqual(argv[argv.index("--session") + 1], self.meta(first)["session_id"])
+        self.assertRegex(self.meta(first)["session_id"], r"^ses_")
+        self.assertEqual(second["round"], 2)
+
+    def test_opencode_failure_is_reported(self):
+        code, result = self.invoke("opencode", case="turn_failed")
+        self.assert_failure(code, result)
+        self.assertIn("quota", result["error"])
+
+    def test_opencode_refused_calls_are_a_warning_and_the_model_is_the_one_asked_for(self):
+        code, result = self.invoke("opencode", case="tool_steps", extra=["--model", "openrouter/z-ai/glm-5.4"])
+        self.assert_answer(code, result)
+        self.assertIn("1 tool call(s) were refused", result["warning"])
+        self.assertEqual(result["model_source"], "requested")
+
+    def test_opencode_session_mismatch_blocks_the_follow_up(self):
+        code, first = self.invoke("opencode")
+        self.assert_answer(code, first)
+        code, second = self.invoke("opencode", case="wrong_session", extra=["--run-dir", first["run_dir"]])
+        self.assertIsNone(second["verdict"])
+        self.assertFalse(second["can_continue"])
+        self.assertIn("did not confirm the conversation", second["warning"])
+
+    def test_opencode_family_follows_the_model_not_the_seat(self):
+        # An OpenCode agent on an OpenAI model is the codex family: a second look for a Codex host.
+        self.configure(agents={"oc-gpt": {"seat": "opencode", "model": "openrouter/openai/gpt-6"},
+                               "oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"},
+                               "oc-lie": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4",
+                                          "family": "kimi"}})
+        for agent, host, family, same in (("oc-gpt", "codex", "codex", True), ("oc-gpt", "claude", "codex", False),
+                                          ("oc-glm", "codex", "glm", False), ("oc-lie", "codex", "kimi", False)):
+            with self.subTest(agent=agent, host=host):
+                code, result = self.invoke(agent, extra=["--host", host])
+                self.assert_answer(code, result)
+                self.assertEqual((result["family"], result["same_family"]), (family, same))
+        # overriding the model on the command line re-derives the family, so it cannot be dodged
+        code, result = self.invoke("oc-glm", extra=["--host", "codex", "--model", "openrouter/openai/gpt-6"])
+        self.assert_answer(code, result)
+        self.assertEqual((result["family"], result["same_family"]), ("codex", True))
+        code, result = self.invoke("opencode", extra=["--host", "codex", "--model", "openrouter/openai/gpt-6"])
+        self.assertEqual((result["family"], result["same_family"]), ("codex", True))
+
+    def test_a_follow_up_cannot_switch_an_opencode_run_to_another_family(self):
+        self.configure(agents={"oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"}})
+        code, first = self.invoke("oc-glm")
+        self.assert_answer(code, first)
+        code, refused = self.invoke("oc-glm", extra=["--run-dir", first["run_dir"], "--model", "openrouter/openai/gpt-6"])
+        self.assertEqual(code, 2, refused)
+        self.assertIn("another family", refused["error"])
+        code, same = self.invoke("oc-glm", extra=["--run-dir", first["run_dir"], "--model", "openrouter/z-ai/glm-5.5"])
+        self.assert_answer(code, same)
+
+    def test_the_connection_check_never_calls_opencode_or_copilot(self):
+        calls = []
+        real = ask.work
+
+        def spy(a):
+            calls.append(a.seat)
+            return real(a)
+        with patch.object(ask, "work", side_effect=spy), contextlib.redirect_stdout(io.StringIO()):
+            ask.main(["--check", "--host", "claude"])
+        self.assertEqual(sorted(calls), ["claude", "codex", "gemini"])
 
     def test_consult_only_agent_cannot_write(self):
         self.configure(agents={"rev": {"seat": "codex", "roles": ["consult"]}})
