@@ -972,9 +972,36 @@ def save_setup(args) -> dict:
     return config
 
 
+def save_agent(args) -> dict:
+    config = load_config(for_update=True)
+    try:
+        if args.remove_agent:
+            roster.remove_agent(config, args.remove_agent)
+        else:
+            entry = {"seat": args.seat, "model": args.model, "effort": args.effort, "family": args.family,
+                     "cost": args.cost, "max_credits": args.max_credits}
+            if args.roles:
+                entry["roles"] = [r.strip() for r in args.roles.split(",") if r.strip()]
+            if args.good_for:
+                entry["good_for"] = [g.strip() for g in args.good_for.split(",") if g.strip()]
+            roster.add_agent(config, args.add_agent, {k: v for k, v in entry.items() if v is not None})
+    except ValueError as exc:
+        raise RunError(str(exc)) from None
+    config.setdefault("version", 1)
+    save_config(config)
+    return {"agents": {n: roster.resolve(n, config) for n in roster.agents(config)}}
+
+
+def agents_report() -> dict:
+    config = load_config()
+    return {"config_path": str(council_home() / "config.json"),
+            "seats": {s: {"name": i["name"], "family": i["family"]} for s, i in roster.SEATS.items()},
+            "agents": {n: roster.resolve(n, config) for n in roster.agents(config)}}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup"))
+    parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup", "agents"))
     parser.add_argument("--host", choices=PROVIDERS,
                         help="Actual host of the user conversation; do not infer from installed binaries.")
     parser.add_argument("--builder", help="Builder: a seat or an agent name.")
@@ -986,6 +1013,14 @@ def main(argv=None) -> int:
     parser.add_argument("--build-connectors", choices=("on", "off"),
                         help="setup: whether a guest that builds gets the user's MCP servers and connectors.")
     parser.add_argument("--seats", help="setup: comma-separated providers that take part (default: installed).")
+    parser.add_argument("--add-agent", help="setup: add or replace a named agent in the roster.")
+    parser.add_argument("--remove-agent", help="setup: remove a named agent from the roster.")
+    parser.add_argument("--seat", help="setup --add-agent: which CLI the agent runs on.")
+    parser.add_argument("--roles", help="setup --add-agent: comma-separated consult,build.")
+    parser.add_argument("--cost", choices=roster.COSTS, help="setup --add-agent: cost tier.")
+    parser.add_argument("--good-for", help="setup --add-agent: comma-separated task words.")
+    parser.add_argument("--family", help="setup --add-agent: override the family inferred from the model.")
+    parser.add_argument("--max-credits", type=int, help="setup --add-agent: per-call credit cap (copilot).")
     parser.add_argument("--provider", help="A seat or an agent name.")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--plan", default="PLAN.md")
@@ -1014,11 +1049,17 @@ def main(argv=None) -> int:
         if args.mode == "seats":
             print(json.dumps(seats_report(args.host), indent=2))
             return 0
+        if args.mode == "agents":
+            print(json.dumps(agents_report(), indent=2))
+            return 0
         if not args.host:
             raise RunError("--host is required: the provider the user is actually talking to.")
         if (os.environ.get("COUNCIL_GUEST") or os.environ.get("JURY_GUEST")) and args.mode in ("review", "build", "inspect"):
             raise RunError("This agent was itself called as a Council guest, and a guest does not call "
                            "other agents. Do the task yourself.")
+        if args.mode == "setup" and (args.add_agent or args.remove_agent):
+            print(json.dumps(save_agent(args), indent=2))
+            return 0
         if args.mode == "setup":
             print(json.dumps(save_setup(args), indent=2))
             return 0

@@ -1066,5 +1066,37 @@ class AgentRoleTests(unittest.TestCase):
             runner.resolve_roles("claude", reviewer="ghost", config=self.CONFIG)
 
 
+class AgentSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        patcher = patch.dict(os.environ, {"COUNCIL_HOME": self.temp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def main(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = runner.main(list(argv))
+        return code, out.getvalue()
+
+    def test_add_list_remove(self):
+        code, _ = self.main("setup", "--host", "claude", "--add-agent", "oc-kimi", "--seat", "codex",
+                            "--model", "gpt-6-luna", "--roles", "consult,build", "--cost", "free",
+                            "--good-for", "tests,small-features")
+        self.assertEqual(code, 0)
+        code, out = self.main("agents")
+        listed = json.loads(out)
+        self.assertEqual(listed["agents"]["oc-kimi"]["model"], "gpt-6-luna")
+        self.assertEqual(listed["agents"]["oc-kimi"]["family"], "codex")
+        self.assertEqual(self.main("setup", "--host", "claude", "--remove-agent", "oc-kimi")[0], 0)
+        self.assertNotIn("oc-kimi", json.loads(self.main("agents")[1])["agents"])
+
+    def test_bad_agent_changes_nothing(self):
+        code, _ = self.main("setup", "--host", "claude", "--add-agent", "Bad Name", "--seat", "codex")
+        self.assertEqual(code, 1)
+        self.assertFalse((Path(self.temp.name) / "config.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
