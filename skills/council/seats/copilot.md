@@ -1,12 +1,34 @@
 # Seat: copilot (GitHub Copilot CLI)
 
-Draft notes from the first live capture (Copilot CLI 1.0.128, macOS, 2026-12-17). Task 9 turns this into the full card.
+Verified live on macOS with Copilot CLI 1.0.128 (2026-12-17): one read round (one premium request, about 0.2 AI credit) and one launch with a model that does not exist. Nothing else was run.
 
-- **Call:** `copilot -p <short instruction pointing at the brief> --output-format json --no-ask-user --no-custom-instructions --disable-builtin-mcps --no-auto-update --deny-tool shell --deny-tool write --deny-tool memory --session-id <uuid> --max-ai-credits N`, with `COPILOT_ALLOW_PROCESS_SPAWN=0`.
-- **`--max-ai-credits` must be at least 30.** `1` is refused at launch ("Use at least 30 AI credits"). A trivial read round used about 0.2 credit and 1 premium request.
-- **Verified:** with the deny rules, `bash` (shell) and `apply_patch` (write) were refused (`tool.execution_complete`, `success: false`, `error.code: "denied"`); no file was created; reading `hello.txt` worked (tool `view`).
-- **Session id:** the id passed with `--session-id` is echoed in `session.start`, in the final `result` event and by `--session-id` on resume.
-- **Model:** reported on `assistant.message` (`data.model`). With the user's default (`auto`) the model was `mai-code-2-flash`.
-- **Events:** `session.start`, `assistant.turn_start`, `tool.execution_start/complete`, `assistant.message` (the final answer has `phase: "final_answer"`, earlier ones have tool requests and empty content), `session.error` (`data.message`) for a bad model, then `result` (`exitCode`, `usage.premiumRequests`). Many `ephemeral` delta events in between.
-- **Plugins:** the user's `awesome-copilot` plugin tried to start an MCP server and was blocked by `COPILOT_ALLOW_PROCESS_SPAWN=0`. No hooks ran. The user's personal skills (`~/.copilot/skills`) are still listed to the model. `COPILOT_HOME` is therefore not relocated.
-- **Not switched off:** URLs the user already approved in `~/.copilot/settings.json` (`allowedUrls`) stay approved; skills stay visible; custom instructions are off.
+**Consult only.** `ask.py` refuses `--write` for this seat and `runner.py` never builds with it. Copilot is a scarce, counted quota (a few free requests): use it when the user names it.
+
+Like OpenCode, it runs several model families, so a bare `copilot` seat has an unknown family and `runner.py` will not use it for a review. Give the agent a `family` in the roster (`--family gemini`, for instance) or a model Council can read the vendor from.
+
+## How the script calls it
+
+`copilot -p <short pointer to the brief> -C <project> --output-format json --no-ask-user --no-custom-instructions --disable-builtin-mcps --no-auto-update --deny-tool shell --deny-tool write --deny-tool memory --session-id <uuid> --add-dir <each read folder> --add-dir <run folder> [--model <id>] --max-ai-credits <n>`, with `COPILOT_ALLOW_PROCESS_SPAWN=0` in its environment. No `--allow-all`, `--allow-all-tools`, `--allow-tool` or `--yolo`, ever: in `-p` mode a tool request that no rule allows is denied, and a deny rule wins over every allow.
+
+- **`--max-ai-credits` must be at least 30.** A cap of 1 is refused at launch ("Use at least 30 AI credits"), so a roster `max_credits` below 30 is raised to 30. The read round that was checked used about 0.2 credit.
+- **The session id is ours.** A new conversation takes a UUID that `ask.py` or `runner.py` chooses; the same `--session-id` resumes it, and the CLI echoes it in `session.start` and in the closing `result`. A result under a different id is treated as an unconfirmed conversation.
+- The brief is a file the guest opens with its `view` tool (the run folder is added with `--add-dir`); nothing goes to standard input.
+
+## What was verified
+
+- **It cannot write or run anything.** Asked to create `x.txt` and run `echo 1`, the shell command (`bash`) came back `Permission to run this tool was denied due to the following rules: shell`, the patch (`apply_patch`) was denied by `write`, and no file was created. Reading `hello.txt` with `view` worked.
+- **Plugins and hooks.** The user's `awesome-copilot` plugin tried to start an MCP server and was stopped by `COPILOT_ALLOW_PROCESS_SPAWN=0` (the stream says so). No hook ran. `COPILOT_HOME` was therefore **not** relocated.
+- **Not switched off:** the user's personal skills (`~/.copilot/skills`) are still listed to the model, and URLs the user already approved in `~/.copilot/settings.json` (`allowedUrls`) stay approved for the guest's web tools. Custom instructions (AGENTS.md and the like) are off.
+- Commands Copilot itself calls read-only run without asking in `-p` mode, which is why `shell` is denied outright rather than left to the prompt.
+
+## What the stream looks like
+
+JSON lines with a `type`: `session.start` (`data.sessionId`), `assistant.message` (`data.content`, `data.model`; the final answer has `phase: "final_answer"` and earlier ones carry tool requests), `tool.execution_start` / `tool.execution_complete` (`success: false` and `error.code: "denied"` for a refused call), `session.error` (`data.message`) and a closing `result` (`exitCode`, `usage.premiumRequests`), with many `ephemeral` delta events in between. The model is reported (with the user's default `auto` it was `mai-code-2-flash`). A model that does not exist ends in `session.error: Model "x" is not available`, `exitCode: 1`, and no premium request is charged.
+
+## Reviews
+
+As for OpenCode: one JSON object in the reply, taken from the last one with a `verdict`, validated, one retry in the same session.
+
+## Speed and cost
+
+A short round took about 15 seconds. Every round is a premium request. The default timeout is 600 seconds.
