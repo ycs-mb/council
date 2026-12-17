@@ -1208,6 +1208,25 @@ class AgentSetupTests(unittest.TestCase):
         self.assertEqual(json.loads(out)["removed"], [wt["path"]])
         self.assertFalse(Path(wt["path"]).exists())
 
+    def test_worktrees_yes_without_prune_is_an_error_and_removes_nothing(self):
+        repo, wt = self.make_repo_with_worktree()
+        code, out = self.main("worktrees", "--repo", str(repo), "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("--prune", self.stderr)
+        self.assertEqual(out, "")
+        self.assertTrue(Path(wt["path"]).is_dir())
+        code, _ = self.main("seats", "--host", "claude", "--prune")
+        self.assertEqual(code, 1)
+
+    def test_worktrees_prune_prints_what_it_left_alone_and_why(self):
+        repo, wt = self.make_repo_with_worktree()
+        subprocess.run(["git", "worktree", "lock", wt["path"]], cwd=repo, check=True, capture_output=True)
+        code, out = self.main("worktrees", "--repo", str(repo), "--prune", "--yes")
+        self.assertEqual(code, 0, self.stderr)
+        report = json.loads(out)
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(report["skipped"], [{"path": wt["path"], "reason": "locked"}])
+
     def test_worktrees_outside_a_repository_is_a_plain_error(self):
         plain = Path(self.temp.name) / "plain"
         plain.mkdir()

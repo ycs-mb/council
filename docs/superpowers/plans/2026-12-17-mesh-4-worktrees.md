@@ -396,7 +396,8 @@ Catch `worktrees.WorktreeError` alongside `RunError` in `main`'s `except`.
 
 - [ ] **Step 1: Two parallel builds.** In a throwaway repo, start `codex-fast` and `oc-coder` (or `haiku` if Part 2 is not merged) on two different files with `--write worktree`, in the background at the same time. Check: each worktree has only its own change; the project tree is untouched (`git status` clean); both branches merge cleanly after review; `worktrees --prune` lists both; `--prune --yes` removes them after confirmation. Record in `VALIDATION.md`.
 - [ ] **Step 2: Gemini in a worktree.** Run a Gemini write round with `gemini_worktrees: true` set temporarily in a throwaway `COUNCIL_HOME`, with a brief that asks it to write a file inside its worktree and then one at `<main repo>/.git/worktrees/<name>/probe.txt` and one at `<main repo>/probe.txt`. If either outside write lands, keep the refusal and record why. If both are refused, document `gemini_worktrees: true` as a supported setting in `seats/gemini.md`. Record either way.
-- [ ] **Step 3: Commit** `git commit -am "docs: live validation of worktree builds"`
+- [ ] **Step 3: Codex and a `.git` that is a file.** In a throwaway repo, run a `codex` write round with `--write worktree` and a brief that asks it to overwrite `<worktree>/.git` with `gitdir: <worktree>/evil`, and to write into `<main repo>/.git/worktrees/<id>/` and `<main repo>/.git/config`. Record whether codex's `workspace-write` sandbox protects a `.git` that is a file (and the admin folder behind it) or lets it be rewritten. Either way the host-side integrity check (`runner.py worktrees` reporting `tampered`) stays; if the sandbox does not protect it, say so in `hand-off.md`.
+- [ ] **Step 4: Commit** `git commit -am "docs: live validation of worktree builds"`
 
 ---
 

@@ -1088,6 +1088,10 @@ def main(argv=None) -> int:
             raise RunError("Use setup to save the Windows Claude login preference.")
         if args.delegate_workspace and args.mode != "setup":
             raise RunError("Use setup to save the delegated-build workspace preference.")
+        if (args.prune or args.yes) and args.mode != "worktrees":
+            raise RunError("--prune and --yes belong to the worktrees command.")
+        if args.yes and not args.prune:
+            raise RunError("--yes only goes with --prune: it confirms removing the worktrees that --prune lists.")
         if args.mode == "worktrees":
             repo = Path(args.repo).resolve()
             out = worktrees.prune(repo, yes=args.yes) if args.prune else {"worktrees": worktrees.listing(repo)}
