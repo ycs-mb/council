@@ -67,6 +67,11 @@ if case == 'timeout':
     sys.exit(0)
 if case == 'empty':
     sys.exit(0)
+if case == 'echo_quota':      # a CLI that echoes the prompt on stderr, then fails with a quota error
+    sys.stderr.write('prompt: ' + json.loads(invocation.read_text(encoding='utf-8'))['brief'].strip() + '\n')
+    sys.stderr.write(('padding ' * 25) + '\n' + ('padding ' * 25) + '\n')
+    sys.stderr.write('HTTP 429 too many requests\n')
+    sys.exit(7)
 
 session = os.environ['FAKE_SESSION']
 if case == 'wrong_session':
@@ -101,8 +106,8 @@ elif argv[:3] == ['-p', '--output-format', 'json'] and case == 'not_a_result':
 elif argv[:3] == ['-p', '--output-format', 'json'] and case == 'no_subtype':
     emit({'type': 'result', 'is_error': False, 'session_id': session, 'result': answer})
 elif argv[:3] == ['-p', '--output-format', 'json']:
-    emit({'type': 'result', 'subtype': 'success', 'is_error': case == 'turn_failed',
-          'session_id': session, 'result': answer,
+    emit({'type': 'result', 'subtype': 'success', 'is_error': case in ('turn_failed', 'error_quota'),
+          'session_id': session, 'result': 'HTTP 429 too many requests' if case == 'error_quota' else answer,
           'modelUsage': {'claude-reported': {'inputTokens': 10}}})
 else:
     sys.exit('Unrecognized fake CLI arguments')
@@ -213,6 +218,49 @@ class AskTests(unittest.TestCase):
         self.assertEqual(option_values(argv, "-m"), ["gpt-6-astra"])
         self.assertEqual((result["seat"], result["agent"], result["family"]), ("codex", "codex-deep", "codex"))
         self.assertEqual(self.meta(result)["agent"], "codex-deep")
+
+    def usage_lines(self):
+        log = self.home / "usage.jsonl"
+        return [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+    def test_every_round_is_logged_without_the_brief(self):
+        self.configure(agents={"codex-deep": {"seat": "codex", "model": "gpt-6-astra"}})
+        code, result = self.invoke("codex-deep")
+        self.assert_answer(code, result)
+        (line,) = self.usage_lines()
+        self.assertEqual((line["seat"], line["agent"], line["family"], line["mode"], line["ok"]),
+                         ("codex", "codex-deep", "codex", "read", True))
+        self.assertEqual(line["run_dir"], result["run_dir"])
+        self.assertNotIn(ANSWER, json.dumps(line))
+        self.assertNotIn(BRIEF.strip(), json.dumps(line))
+
+    def test_stderr_that_echoes_the_prompt_never_reaches_the_log(self):
+        secret = "PRIVATE-TASK-TEXT-8841"
+        brief = self.root / "secret brief.md"
+        brief.write_text(f"# Work order\n{secret}\n", encoding="utf-8")
+        code, result = self.invoke("codex", case="echo_quota", brief=brief)
+        self.assert_failure(code, result)
+        self.assertIn(secret, result["error"])            # the run's own record keeps it
+        (line,) = self.usage_lines()
+        self.assertNotIn(secret, json.dumps(line))
+        self.assertNotIn("stderr", line["error"])
+        self.assertTrue(line["quota_hit"])                # found in stderr, past the 300th character
+
+    def test_a_claude_error_result_is_read_for_quota_but_its_text_is_not_logged(self):
+        for case, hit in (("turn_failed", False), ("error_quota", True)):
+            with self.subTest(case=case):
+                code, result = self.invoke("claude", case=case)
+                self.assert_failure(code, result)
+                self.assertIn("claude ended with an error:", result["error"])
+                line = self.usage_lines()[-1]
+                self.assertEqual(line["error"], "claude ended with an error")
+                self.assertIs(line["quota_hit"], hit)
+
+    def test_a_failed_round_is_logged_with_its_quota_hit(self):
+        code, result = self.invoke("codex", case="turn_failed")
+        self.assert_failure(code, result)
+        (line,) = self.usage_lines()
+        self.assertEqual((line["seat"], line["ok"], line["quota_hit"]), ("codex", False, True))
 
     def test_same_family_is_by_family(self):
         self.configure(agents={"opus": {"seat": "claude", "model": "opus"}})

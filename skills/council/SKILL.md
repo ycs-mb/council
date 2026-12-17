@@ -61,6 +61,14 @@ python SCRIPTS/runner.py setup --host <host> --remove-agent <name>
 
 Same family is judged by model family, not seat name. Opus reviewing for a Sonnet host is a second look, not an outside view. `runner.py` refuses a same-family reviewer or inspector unless the user saved a same-family guest. `ask.py` does not refuse; it reports `same_family: true` in its result, and you must say so to the user. A `consult`-only agent cannot be given `--write` or build, and a run keeps the roles it started with: naming another agent or seat on a continued run is refused. Only a seat that runs many families may set `--family` on an agent; Claude, Codex and Gemini agents always keep their seat's family.
 
+## Routing a build
+
+When work has several pieces, or the user says `/council agents`, `/council route <task>` or `/council build <task>`, read [references/routing.md](references/routing.md) first. It says how you pick an agent for each piece, how reviews are paired, and when you must ask.
+
+- `/council agents`: run `python SCRIPTS/runner.py agents` and show a table of each agent with its seat, model, family, roles, cost, `good_for`, today's calls and whether it is available. List `skipped` entries with their errors.
+- `/council route <task>`: a dry run. Split the task, write one routing line per piece, and stop. No agent is called.
+- `/council build <task>`: consult, then route, then get one yes on the routing plan, then build the pieces (in parallel where they touch different files, after Part 4; one writer at a time until then), then cross-review each by another family, then ask before each merge.
+
 ## The four levels
 
 Start at the lowest level that does the job. Each level can turn into the next in the same conversation with the guest, with no new briefing.
@@ -189,8 +197,9 @@ Guests still do not see each other's answers unless you put them in a brief, and
 ## Files in this skill
 
 - `scripts/ask.py` and `scripts/runner.py`: the two runners. Standard library only, Python 3.10+.
+- `scripts/usage.py` keeps the call log (`~/.council/usage.jsonl`) that `runner.py agents` summarises as `today`.
 - `scripts/watch.py`, `scripts/challenge.py` and `scripts/watch/` provide the local viewer. Only a confirmed challenge invokes a reviewer through `ask.py`.
 - `seats/`: one card per seat, with what it can and cannot do, what a brief to it needs, and what was verified live.
 - `levels/`: back and forth, hand-off, loop. Read one only when you go past an Ask.
-- `references/`: the plan-bound runner's commands, limits and compatibility notes.
+- `references/`: the routing rules, and the plan-bound runner's commands, limits and compatibility notes.
 - `formats/`: the glossary and decision-record formats the Loop uses.
