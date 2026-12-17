@@ -307,7 +307,7 @@ class RunnerTests(unittest.TestCase):
     def test_inspection_requires_other_provider_and_fresh_session(self):
         code, _, _, error = self.invoke(mode="inspect", extra=("--base", self.base, "--provider", "claude"))
         self.assertEqual(code, 1)
-        self.assertIn("opposite the builder", error)
+        self.assertIn("another model family than the builder", error)
         _, _, previous, _ = self.invoke()
         code, _, _, error = self.invoke(mode="inspect", extra=("--base", self.base, "--resume", str(previous)))
         self.assertEqual(code, 1)
@@ -515,6 +515,23 @@ class RunnerTests(unittest.TestCase):
 
     def argv_of(self, record):
         return json.loads((Path(record["artifacts"]) / "command.json").read_text(encoding="utf-8"))
+
+    def test_agent_name_launches_its_seat_with_its_model_and_effort(self):
+        self.configure(agents={"codex-deep": {"seat": "codex", "model": "gpt-6-astra", "effort": "high"}})
+        code, record, path, _ = self.invoke("claude", extra=("--reviewer", "codex-deep"))
+        self.assertEqual(code, 0)
+        argv = json.loads((path.parent / "command.json").read_text(encoding="utf-8"))
+        self.assertIn("gpt-6-astra", argv)                       # -m from the agent
+        self.assertIn('model_reasoning_effort="high"', argv)     # effort from the agent
+        self.assertEqual((record["provider"], record["agent"], record["family"]),
+                         ("codex", "codex-deep", "codex"))
+        self.assertEqual(record["requested_model"], "gpt-6-astra")
+
+    def test_same_family_agent_cannot_review_for_its_host(self):
+        self.configure(agents={"opus": {"seat": "claude", "model": "opus"}})
+        code, _, _, error = self.invoke("claude", extra=("--reviewer", "opus"))
+        self.assertEqual(code, 1)
+        self.assertIn("another model family", error)
 
     def test_nothing_saved_keeps_two_provider_roles(self):
         expected = {("claude", None): ("codex", "codex"), ("claude", "codex"): ("codex", "claude"),

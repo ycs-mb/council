@@ -621,27 +621,42 @@ def run(args) -> int:
         # The approval says who reviewed the plan, so the inspector can be a seat that did not.
         try:
             approved = json.loads(Path(args.approval).read_text(encoding="utf-8"))
-            reviewer = approved.get("provider") if approved.get("mode") == "review" else None
+            reviewer = (approved.get("agent") or approved.get("provider")) if approved.get("mode") == "review" else None
         except (OSError, ValueError, AttributeError):
             reviewer = None
-        reviewer = reviewer if reviewer in PROVIDERS and reviewer != args.host else None
+        try:
+            ok = reviewer and roster.resolve(reviewer, config)["family"] != roster.family_of(args.host)
+        except KeyError:
+            ok = False
+        reviewer = reviewer if ok else None
     roles = resolve_roles(args.host, reviewer=reviewer, builder=args.builder,
                           inspector=args.inspector, config=config)
-    provider = args.provider or (roles["builder"] if args.mode == "build" else
-                                 roles["inspector"] if args.mode == "inspect" else roles["reviewer"])
+    agent = args.provider or (roles["builder"] if args.mode == "build" else
+                              roles["inspector"] if args.mode == "inspect" else roles["reviewer"])
+    try:
+        profile = roster.resolve(agent, config)
+    except KeyError:
+        raise RunError(f"Unknown seat or agent '{agent}'. `runner.py agents` lists them.") from None
+    provider = profile["seat"]
+    args.model = args.model or profile["model"]
+    args.effort = args.effort or profile["effort"]
+    host_family = roster.family_of(args.host)
+    builder_family = roster.resolve(roles["builder"], config)["family"]
     same_family = saved_guest(config, args.host) == args.host
-    if args.mode == "review" and provider == args.host and not same_family:
-        raise RunError("Plan review must use the provider opposite the planner/host.")
-    if args.mode == "inspect" and provider == roles["builder"] and not same_family:
-        raise RunError("Inspection must use the provider opposite the builder.")
-    if args.mode == "build" and provider != roles["builder"]:
+    if args.mode == "review" and profile["family"] == host_family and not same_family:
+        raise RunError("Plan review must use another model family than the planner/host.")
+    if args.mode == "inspect" and profile["family"] == builder_family and not same_family:
+        raise RunError("Inspection must use another model family than the builder.")
+    if args.mode == "build" and agent != roles["builder"]:
         raise RunError("Build provider must match the builder. Use --builder to change both roles.")
+    if args.mode == "build" and "build" not in profile["roles"]:
+        raise RunError(f"Agent '{agent}' is not allowed to build (roles: {', '.join(profile['roles'])}).")
     if args.mode == "build" and provider == "gemini":
         raise RunError("Gemini cannot be a delegated builder through this runner. Let the host or "
                        "another provider build, or use the hand-off level (ask.py).")
     # Record the roles this call actually used, not only the defaults.
     if args.mode in ("review", "inspect"):
-        roles["reviewer" if args.mode == "review" else "inspector"] = provider
+        roles["reviewer" if args.mode == "review" else "inspector"] = agent
     if args.timeout is None:
         args.timeout = 1500 if provider == "gemini" else 600
     # Bind approval and the dispatched work order to the same captured bytes.
@@ -676,7 +691,8 @@ def run(args) -> int:
         raise RunError("Keep run artifacts outside the target checkout so they do not contaminate its diff.")
     root.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="claudex-", dir=root))
-    record = {"status": "running", "mode": args.mode, "provider": provider, "roles": roles,
+    record = {"status": "running", "mode": args.mode, "provider": provider,
+              "agent": profile["agent"], "family": profile["family"], "roles": roles,
               "repo": str(repo), "plan": str(plan), "plan_sha256": digest(plan_body),
               "requested_model": args.model, "requested_effort": args.effort,
               "build_connectors": connectors if args.mode == "build" else None,
@@ -961,16 +977,16 @@ def main(argv=None) -> int:
     parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup"))
     parser.add_argument("--host", choices=PROVIDERS,
                         help="Actual host of the user conversation; do not infer from installed binaries.")
-    parser.add_argument("--builder", choices=PROVIDERS)
-    parser.add_argument("--reviewer", choices=PROVIDERS, help="Plan reviewer; default is the saved guest.")
-    parser.add_argument("--inspector", choices=PROVIDERS, help="Final inspector; never the builder.")
+    parser.add_argument("--builder", help="Builder: a seat or an agent name.")
+    parser.add_argument("--reviewer", help="Plan reviewer (a seat or an agent name); default is the saved guest.")
+    parser.add_argument("--inspector", help="Final inspector (a seat or an agent name); never the builder.")
     parser.add_argument("--default-guest", choices=PROVIDERS, help="setup: the outside agent to use by default.")
     parser.add_argument("--windows-claude-login", choices=("auto", "on", "off"),
                         help="setup: native Claude Code can use an existing Windows login when signed out (auto by default).")
     parser.add_argument("--build-connectors", choices=("on", "off"),
                         help="setup: whether a guest that builds gets the user's MCP servers and connectors.")
     parser.add_argument("--seats", help="setup: comma-separated providers that take part (default: installed).")
-    parser.add_argument("--provider", choices=PROVIDERS)
+    parser.add_argument("--provider", help="A seat or an agent name.")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--plan", default="PLAN.md")
     parser.add_argument("--model", help="Explicit model override; omitted means provider CLI default.")
