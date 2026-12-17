@@ -18,14 +18,14 @@ Break the request into pieces. Each piece needs a clear owner and a pass/fail ch
 
 ## 3. The rules
 
-First match wins, top to bottom.
+First match wins, top to bottom. The order matters: the narrow cases come before the general "bounded with a check" rule at the end, because that one would otherwise match every one of them.
 
-1. **Ambiguous, architectural, or costly if wrong** (auth, payments, migrations, concurrency, data loss, a public API) → the host builds it. Use the `opus` agent when the host is stuck or the risk is high.
-2. **Needs to compile or run tests while building** → a `codex` agent with the `build` role. Codex is the only seat whose shell is sandboxed to its folder.
-3. **Bounded, with a check** (helpers, fixtures, tests for existing code, docs, renames, small refactors) → the cheapest `build` agent whose `good_for` matches the piece. Cost order: `free`, then `low`, then `premium`.
-4. **Trivial text edits** → `haiku`.
-5. **Reads many files or a large context** → a `gemini` agent (consult).
-6. **Bulk or repetitive work, or the free quotas are used up** → an `opencode` build agent such as `oc-coder`, when the roster has one.
+1. **Ambiguous, architectural, or costly if wrong** (auth, payments, migrations, concurrency, data loss, a public API) → the host builds it. Use the `opus` agent for a consult when the host is stuck (for example after two failed attempts) or the risk is high.
+2. **The builder has to iterate on compiler or test output** (new logic with tests to get green, build errors to chase) → a `codex` agent with the `build` role. Codex is the only seat whose shell is sandboxed to its folder.
+3. **Trivial text edits in a few files** (a typo, a comment, a string, a version number) → `haiku`.
+4. **Reads many files or a large context, and the output is an answer rather than code** → a `gemini` agent (consult). The host checks the claims it makes.
+5. **Bulk or repetitive work** (the same change across many files, many similar cases or fixtures), or every matching free agent is unavailable today → an `opencode` build agent such as `oc-coder`, when the roster has one.
+6. **Anything else that is bounded and has a check** (helpers, docs, small refactors, data and config files) → the cheapest available `build` agent whose `good_for` matches the piece. Cost order: `free`, then `low`, then `premium`.
 
 If no agent fits a piece, the host does it and says so in the routing line.
 
