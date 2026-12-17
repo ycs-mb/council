@@ -66,3 +66,41 @@ class WorktreeTests(unittest.TestCase):
         plain.mkdir()
         with self.assertRaises(worktrees.WorktreeError):
             worktrees.create(plain, agent="x", label="y")
+
+    def test_listing_shows_only_council_worktrees_with_merged_state(self):
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        git(self.repo, "worktree", "add", "-q", "-b", "mine", str(Path(self.temp.name) / "mine"))
+        listed = worktrees.listing(self.repo)
+        self.assertEqual([w["path"] for w in listed], [wt["path"]])
+        self.assertTrue(listed[0]["merged"])       # no new commits yet: branch is contained in main
+
+        p = Path(wt["path"])
+        (p / "b.txt").write_text("b\n")
+        git(p, "add", "-A")
+        git(p, *IDENT, "commit", "-qm", "b")
+        self.assertFalse(worktrees.listing(self.repo)[0]["merged"])
+
+    def test_prune_is_a_dry_run_without_yes(self):
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        plan = worktrees.prune(self.repo, yes=False)
+        self.assertEqual(plan["would_remove"], [wt["path"]])
+        self.assertTrue(Path(wt["path"]).is_dir())
+        done = worktrees.prune(self.repo, yes=True)
+        self.assertEqual(done["removed"], [wt["path"]])
+        self.assertFalse(Path(wt["path"]).exists())
+        self.assertNotIn(wt["branch"], git(self.repo, "branch"))
+
+    def test_prune_never_touches_unmerged_or_dirty_worktrees(self):
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        (Path(wt["path"]) / "draft.txt").write_text("unsaved\n")     # dirty, nothing committed
+        self.assertEqual(worktrees.prune(self.repo, yes=True)["removed"], [])
+        self.assertTrue(Path(wt["path"]).is_dir())
+        # committed but not merged: also kept, with its branch
+        clean = worktrees.create(self.repo, agent="x", label="z")
+        p = Path(clean["path"])
+        (p / "c.txt").write_text("c\n")
+        git(p, "add", "-A")
+        git(p, *IDENT, "commit", "-qm", "c")
+        self.assertEqual(worktrees.prune(self.repo, yes=True)["removed"], [])
+        self.assertTrue(p.is_dir())
+        self.assertIn(clean["branch"], git(self.repo, "branch"))

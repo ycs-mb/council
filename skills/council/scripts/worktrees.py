@@ -56,3 +56,41 @@ def create(repo, *, agent: str, label: str, with_uncommitted: bool = False) -> d
                 shutil.copy2(src, dest)
                 copied.append(name)
     return {"path": str(path), "branch": branch, "base": base, "repo": str(repo), "copied": copied}
+
+
+def listing(repo) -> list[dict]:
+    repo = root_of(Path(repo))
+    current = _git(repo, "rev-parse", "HEAD").strip()
+    ours = (council_home() / "worktrees").resolve()
+    found, entry = [], {}
+    for line in _git(repo, "worktree", "list", "--porcelain").splitlines() + [""]:
+        if not line:
+            if entry.get("worktree") and Path(entry["worktree"]).resolve().is_relative_to(ours):
+                path = Path(entry["worktree"])
+                branch = entry.get("branch", "").removeprefix("refs/heads/")
+                merged = subprocess.run(["git", "merge-base", "--is-ancestor", entry.get("HEAD", ""), current],
+                                        cwd=repo, capture_output=True).returncode == 0
+                dirty = bool(_git(path, "status", "--porcelain").strip()) if path.is_dir() else False
+                found.append({"path": str(path), "branch": branch, "head": entry.get("HEAD"),
+                              "merged": merged, "dirty": dirty})
+            entry = {}
+            continue
+        key, _, value = line.partition(" ")
+        entry[key] = value
+    return found
+
+
+def prune(repo, *, yes: bool) -> dict:
+    """Remove council worktrees whose commits are all in the current HEAD and that have no
+    uncommitted files. Without yes=True this only reports what it would remove."""
+    repo = root_of(Path(repo))
+    targets = [w for w in listing(repo) if w["merged"] and not w["dirty"]]
+    if not yes:
+        return {"would_remove": [w["path"] for w in targets], "removed": []}
+    removed = []
+    for w in targets:
+        _git(repo, "worktree", "remove", w["path"])       # git refuses a dirty tree; never --force
+        if w["branch"]:
+            _git(repo, "branch", "-d", w["branch"])       # git refuses an unmerged branch; never -D
+        removed.append(w["path"])
+    return {"would_remove": [], "removed": removed}
