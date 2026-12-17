@@ -266,3 +266,37 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual([f["path"] for f in done["failed"]], [first["path"]])
         self.assertIn("simulated failure", done["failed"][0]["error"])
         self.assertTrue(Path(first["path"]).is_dir())
+
+    def test_with_uncommitted_replays_staged_added_renamed_deleted_and_linked_files(self):
+        for name in ("gone.txt", "gone2.txt", "old.txt", "stay.txt"):
+            (self.repo / name).write_text(f"{name}\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, *IDENT, "commit", "-qm", "more")
+        (self.repo / "a.txt").write_text("staged edit\n")
+        git(self.repo, "add", "a.txt")                                   # staged, not in the working diff
+        (self.repo / "added.txt").write_text("new and staged\n")
+        git(self.repo, "add", "added.txt")                               # in the index only until committed
+        git(self.repo, "mv", "old.txt", "renamed.txt")
+        git(self.repo, "rm", "-q", "gone.txt")                           # staged deletion
+        (self.repo / "gone2.txt").unlink()                               # unstaged deletion
+        (self.repo / "link").symlink_to("a.txt")                         # untracked symlink
+        (self.repo / "outside").symlink_to("/etc/hosts")                 # points out of the project
+        (self.repo / "sub").mkdir()
+        (self.repo / "sub" / "deep.txt").write_text("deep\n")
+        wt = worktrees.create(self.repo, agent="x", label="y", with_uncommitted=True)
+        path = Path(wt["path"])
+        self.assertEqual((path / "a.txt").read_text(), "staged edit\n")
+        self.assertEqual((path / "added.txt").read_text(), "new and staged\n")
+        self.assertEqual((path / "renamed.txt").read_text(), "old.txt\n")
+        self.assertEqual((path / "sub" / "deep.txt").read_text(), "deep\n")
+        self.assertFalse((path / "old.txt").exists())
+        self.assertFalse((path / "gone.txt").exists())
+        self.assertFalse((path / "gone2.txt").exists())
+        self.assertTrue((path / "stay.txt").is_file())
+        self.assertTrue((path / "link").is_symlink())
+        self.assertEqual(os.readlink(path / "link"), "a.txt")
+        self.assertFalse((path / "outside").exists() or (path / "outside").is_symlink())
+        self.assertEqual(sorted(wt["deleted"]), ["gone.txt", "gone2.txt", "old.txt"])
+        self.assertEqual([s["path"] for s in wt["skipped"]], ["outside"])
+        self.assertIn("outside the project", wt["skipped"][0]["reason"])
+        self.assertEqual(sorted(wt["copied"]), ["a.txt", "added.txt", "link", "renamed.txt", "sub/deep.txt"])

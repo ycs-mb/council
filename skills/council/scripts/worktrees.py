@@ -49,18 +49,38 @@ def create(repo, *, agent: str, label: str, with_uncommitted: bool = False) -> d
     if admin is None:
         raise WorktreeError(f"git made {path} but its administrative folder cannot be found")
     (admin / MARKER).write_text(json.dumps({"path": str(path), "branch": branch}), encoding="utf-8")
-    copied = []
+    copied, deleted, skipped = [], [], []
     if with_uncommitted:
-        # Modified, added and untracked files as they are on disk now; deletions are not replayed.
-        names = _git(repo, "ls-files", "--modified", "--others", "--exclude-standard", "-z").split("\0")
-        for name in sorted(set(n for n in names if n)):
-            src = repo / name
-            if src.is_file() and not src.is_symlink():
-                dest = path / name
+        # What differs from HEAD (staged or not, renames as a delete plus an add) and what is untracked,
+        # replayed as it is on disk now. Ignored files are left behind.
+        names = set(_git(repo, "diff", "--name-only", "--no-renames", "-z", "HEAD").split("\0"))
+        names |= set(_git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
+        for name in sorted(n for n in names if n):
+            src, dest = repo / name, path / name
+            if src.is_symlink():
+                target = os.readlink(src)
+                if not (src.parent / target).resolve().is_relative_to(repo):
+                    skipped.append({"path": name, "reason": "symlink points outside the project"})
+                    continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.unlink(missing_ok=True)
+                os.symlink(target, dest)
+            elif src.is_file():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.is_symlink():
+                    dest.unlink()
                 shutil.copy2(src, dest)
-                copied.append(name)
-    return {"path": str(path), "branch": branch, "base": base, "repo": str(repo), "copied": copied}
+            elif not os.path.lexists(src):
+                if dest.is_symlink() or dest.is_file():
+                    dest.unlink()
+                    deleted.append(name)
+                continue
+            else:
+                skipped.append({"path": name, "reason": "not a regular file or symlink"})
+                continue
+            copied.append(name)
+    return {"path": str(path), "branch": branch, "base": base, "repo": str(repo),
+            "copied": copied, "deleted": deleted, "skipped": skipped}
 
 
 MARKER = "council-worktree"     # written inside the admin folder, which a guest cannot reach
