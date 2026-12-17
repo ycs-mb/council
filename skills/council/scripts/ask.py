@@ -739,6 +739,7 @@ def work(a):
     # rounds can never pick the same round number.
     lock = take_lock(run_dir)
     keep_lock = False
+    fresh_worktree = None       # a worktree made in this call, before any guest has used it
     try:
         (run_dir / "host.pid").write_text(str(os.getpid()), encoding="utf-8")
         meta_path = run_dir / "meta.json"
@@ -848,7 +849,8 @@ def work(a):
                        "edit the runner's own records. Keep the two apart.")
         setup = guest_setup(a)
         if seat == "codex" and setup in (None, "locked"):
-            project = codex_project_config(write or meta["cwd"])
+            # A worktree does not exist yet, but it will hold the project's committed files: look there.
+            project = codex_project_config(meta["cwd"] if planned else write or meta["cwd"])
             if project:
                 raise Fail(f"{project} has its own Codex config (.codex/config.toml), which may start MCP servers "
                            "this script cannot switch off. Use another seat for this project.")
@@ -856,7 +858,8 @@ def work(a):
         if seat == "codex" and setup == "standard":
             try:    # which MCP servers to switch off; fails closed, before the folder exists
                 # asked from where the guest will run, or its nearest folder that exists yet
-                where = next(p for p in [Path(write).resolve(), *Path(write).resolve().parents] if p.is_dir())
+                here = Path(meta["cwd"] if planned else write).resolve()
+                where = next(p for p in [here, *here.parents] if p.is_dir())
                 a.mcp_off = plan_runner.codex_mcp_servers(seat_command("codex"), where)
             except plan_runner.RunError as e:
                 raise Fail(str(e))
@@ -873,6 +876,7 @@ def work(a):
                                                         with_uncommitted=a.with_uncommitted, planned=planned)
                 except worktrees.WorktreeError as e:
                     raise Fail(f"cannot make a worktree: {e}")
+                fresh_worktree = meta["worktree"]
             Path(write).mkdir(parents=True, exist_ok=True)
             if fwd(write) not in meta["write_dirs"]:
                 meta["write_dirs"].append(fwd(write))     # recorded before launch: a failed round may still have written
@@ -960,6 +964,15 @@ def work(a):
                  "answer": str(files["answer"]) if has_answer else None}
         meta["rounds"].append(entry)
         write_meta(meta_path, meta)
+    except Fail as e:
+        if fresh_worktree:      # refused before any guest used it: take it away again, never leave an orphan
+            why = worktrees.discard(fresh_worktree)
+            if why:
+                raise Fail(f"{e} (the new worktree {fresh_worktree['path']} was kept: {why})") from None
+            meta.pop("worktree", None)
+            if meta["rounds"]:
+                write_meta(meta_path, meta)
+        raise
     finally:
         (run_dir / "host.pid").unlink(missing_ok=True)
         (run_dir / "writing.json").unlink(missing_ok=True)

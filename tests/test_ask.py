@@ -1094,6 +1094,78 @@ class AskTests(unittest.TestCase):
         self.assertEqual(len(listing.stdout.splitlines()), 1)
         self.assertEqual(list((self.home / "worktrees").glob("*")), [])
 
+    def commit_all(self, message="more"):
+        subprocess.run(["git", "add", "-A"], cwd=self.project, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                        "commit", "-qm", message], cwd=self.project, check=True, capture_output=True)
+
+    def worktree_count(self):
+        listing = subprocess.run(["git", "worktree", "list"], cwd=self.project, capture_output=True, text=True)
+        return len(listing.stdout.splitlines())
+
+    def test_a_codex_worktree_round_still_refuses_the_projects_own_codex_config(self):
+        self.make_repo()
+        config = self.project / ".codex" / "config.toml"
+        config.parent.mkdir()
+        config.write_text('model = "test-model"\n', encoding="utf-8")
+        self.commit_all()
+        code, result = self.invoke("codex", extra=("--locked", "--write", "worktree"))
+        self.assert_refused(code, result, f"{self.project.as_posix()} has its own Codex config")
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertFalse((self.home / "worktrees").exists() and list((self.home / "worktrees").glob("*")))
+
+    def test_a_codex_worktree_round_looks_up_mcp_servers_from_the_project(self):
+        self.make_repo()
+        servers = json.dumps([{"name": "from-project", "enabled": True}])
+        with patch.dict(os.environ, {"FAKE_MCP": servers}):
+            code, result = self.invoke("codex", extra=("--write", "worktree"))
+        self.assert_answer(code, result)
+        probe = json.loads(self.mcp_invocation.read_text(encoding="utf-8"))
+        self.assertEqual(Path(probe["cwd"]).resolve(), self.project.resolve())
+        self.assertIn("mcp_servers.from-project.enabled=false", " ".join(self.invocation_record()["argv"]))
+
+    def test_a_round_that_fails_after_the_worktree_was_made_removes_the_pristine_worktree(self):
+        self.make_repo()
+        with patch.object(ask, "join_room", side_effect=ask.Fail("room unavailable")):
+            code, result = self.invoke("codex", extra=("--write", "worktree"))
+        self.assertEqual((code, result["ok"]), (2, False))
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertNotIn("council/", subprocess.run(["git", "branch"], cwd=self.project,
+                                                    capture_output=True, text=True).stdout)
+
+    def test_a_failed_follow_up_does_not_leave_a_dangling_worktree_in_the_record(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=("--write", "auto"))
+        with patch.object(ask, "join_room", side_effect=ask.Fail("room unavailable")):
+            code, result = self.invoke(extra=("--run-dir", first["run_dir"], "--write", "worktree"))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertNotIn("worktree", self.meta(first))
+
+    def test_a_failed_round_keeps_a_worktree_with_copied_files_and_says_where(self):
+        self.make_repo()
+        (self.project / "a.txt").write_text("changed\n")
+        with patch.object(ask, "join_room", side_effect=ask.Fail("room unavailable")):
+            code, result = self.invoke("codex", extra=("--write", "worktree", "--with-uncommitted"))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.worktree_count(), 2)
+        kept = next((self.home / "worktrees").glob("*"))
+        self.assertIn(kept.as_posix(), result["error"])
+
+    def test_a_guest_refused_at_launch_in_a_follow_up_takes_its_new_worktree_with_it(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=("--write", "auto"))
+
+        def refuse(*_):
+            raise ask.Fail("refused at launch")
+
+        with patch.dict(ask.ROUND, {"codex": refuse}):
+            code, result = self.invoke(extra=("--run-dir", first["run_dir"], "--write", "worktree"))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertNotIn("worktree", self.meta(first))
+        self.assertEqual(len(self.meta(first)["rounds"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
