@@ -15,6 +15,7 @@ QUOTA = re.compile(
     r"rate[ -]?limit(?:ed| exceeded| reached)|"
     r"(?<!disk )(?:quota|usage limit)\b.{0,20}\b(?:exceeded|exhausted|reached|hit)|"
     r"(?:exceeded|exhausted|hit|reached)\b.{0,30}\b(?:quota|usage limit)|"
+    r"\busage limit\b|rate_limit_error|premium requests? (?:limit|allowance)|"
     r"resource_exhausted|insufficient credits|out of credits|credit balance|exceeded your current plan", re.I)
 # Fields that may be logged; anything else a caller passes is dropped.
 FIELDS = ("agent", "seat", "family", "model", "mode", "ok", "seconds", "error", "run_dir")
@@ -73,7 +74,7 @@ def record(entry: dict, quota_text=None) -> None:
 def summary(day: str | None = None) -> dict:
     """Per agent (or seat when no agent was named): seat, calls, failed, quota_hit, tokens, cost_usd, seconds.
 
-    quota_hit is true when the last call of that agent or seat today hit a quota; a later good call clears it.
+    quota_hit is true once a call of that agent or seat today hit a quota; a later good call clears it.
     """
     day = day or datetime.now().strftime("%Y-%m-%d")
     out: dict = {}
@@ -97,7 +98,10 @@ def summary(day: str | None = None) -> dict:
             s["seat"] = str(e["seat"]) if e.get("seat") else s["seat"]
             s["calls"] += 1
             s["failed"] += 0 if e.get("ok") else 1
-            s["quota_hit"] = bool(e.get("quota_hit"))
+            if e.get("quota_hit"):          # only a later good call clears it, not another kind of failure
+                s["quota_hit"] = True
+            elif e.get("ok"):
+                s["quota_hit"] = False
             for k, v in add.items():
                 s[k] += v
         except (ValueError, TypeError, OverflowError):

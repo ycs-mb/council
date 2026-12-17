@@ -29,7 +29,9 @@ class UsageTests(unittest.TestCase):
                      "You've hit your usage limit", "insufficient credits", "out of credits",
                      "RESOURCE_EXHAUSTED: Quota exceeded for metric", "HTTP 402 Payment Required",
                      "status: 402", "You exceeded your current plan, please check billing",
-                     "error 429: slow down", "Rate limited, retry later"):
+                     "error 429: slow down", "Rate limited, retry later", "usage limit for today",
+                     '{"type": "rate_limit_error"}', "You have reached your monthly premium request limit",
+                     "premium requests allowance used"):
             self.assertTrue(usage.quota_hit(text), text)
         for text in ("", None, "syntax error", "file not found"):
             self.assertFalse(usage.quota_hit(text), text)
@@ -100,6 +102,13 @@ class UsageTests(unittest.TestCase):
         usage.record({"agent": "a", "seat": "codex", "ok": True})
         self.assertFalse(usage.summary()["a"]["quota_hit"])
         self.assertEqual(usage.summary()["a"]["seat"], "codex")
+
+    def test_a_failure_without_quota_text_does_not_clear_a_quota_hit(self):
+        usage.record({"agent": "a", "seat": "codex", "ok": False, "error": "429 too many requests"})
+        usage.record({"agent": "a", "seat": "codex", "ok": False, "error": "syntax error"})
+        self.assertTrue(usage.summary()["a"]["quota_hit"])
+        usage.record({"agent": "a", "seat": "codex", "ok": True})
+        self.assertFalse(usage.summary()["a"]["quota_hit"])
 
     def test_damaged_lines_never_break_the_summary(self):
         good = json.dumps({"when": self.today(), "agent": "good", "seat": "codex", "ok": True})

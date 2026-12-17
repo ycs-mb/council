@@ -626,6 +626,8 @@ def claude_round(a, meta, n, files):
             files["answer"].write_text(res["result"], encoding="utf-8")       # kept as partial_answer on failure
         if res.get("is_error") or res.get("subtype") != "success":
             out["problem"] = out["problem"] or f"claude ended with an error: {str(res.get('result'))[:300]}"
+            # The result text can be model output: the log gets the prefix, and the text is read for quota only.
+            out["log_problem"], out["quota_text"] = "claude ended with an error", str(res.get("result"))
     elif not problem:
         out["problem"] = "claude produced no result"
     return out
@@ -918,11 +920,14 @@ def work(a):
                  "tools_used": r.get("tools_used"), "note": r.get("note"), "verdict": verdict,
                  "answer": str(files["answer"]) if has_answer else None}
         meta["rounds"].append(entry)
+        logged_error = (error or "").split(" | stderr:")[0]      # the stderr tail can echo the prompt
+        if r.get("log_problem") and logged_error.startswith(r["log_problem"]):
+            logged_error = r["log_problem"]
         usage.record({"agent": meta.get("agent"), "seat": seat, "family": meta.get("family"),
                       "model": entry["model"], "mode": entry["mode"], "ok": ok,
                       "seconds": entry["seconds"], "usage": entry["usage"],
-                      "error": (error or "").split(" | stderr:")[0] or None, "run_dir": str(run_dir)},
-                     quota_text=error)       # the stderr tail can echo the prompt: read for quota, never logged
+                      "error": logged_error or None, "run_dir": str(run_dir)},
+                     quota_text=f"{error or ''} {r.get('quota_text') or ''}")   # read for quota, never logged
         write_meta(meta_path, meta)
     finally:
         (run_dir / "host.pid").unlink(missing_ok=True)

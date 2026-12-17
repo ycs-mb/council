@@ -38,7 +38,7 @@ If no agent fits a piece, the host does it and says so in the routing line.
 
 ## 5. Availability
 
-Run `runner.py agents` once per task. Skip any agent with `available: false`: its quota ran out today. `today` shows what each agent has done so far. `available` is a guess from today's log, and the host may override it (a quota that reset, or an agent the user asks for by name). Quota is per account for `codex`, `gemini`, `opencode` and `copilot`: when any agent on one of those seats, or the bare seat, hit its quota (its last call today), every agent on that seat shows `available: false`, and `seat_quota_hit` says which seats. For `claude` only the agent's own hit counts, since limits are per model. A later good call clears the hit.
+Run `runner.py agents` once per task. Skip any agent with `available: false`: its quota ran out today. `today` shows what each agent has done so far. `available` is a guess from today's log, and the host may override it (a quota that reset, or an agent the user asks for by name). Quota is per account for `codex`, `gemini`, `opencode` and `copilot`: when any agent on one of those seats, or the bare seat, hit its quota today and no good call has followed, every agent on that seat shows `available: false`, and `seat_quota_hit` says which seats. For `claude` only the agent's own hit counts, since limits are per model. A later good call clears the hit.
 
 If the agent a rule names is unavailable, propose the cheapest available build agent whose `good_for` matches (often `oc-coder`) and wait for a yes. Never switch to another agent silently after a failure. Report it and propose the next candidate, and let the user say yes.
 
