@@ -219,6 +219,9 @@ class AskTests(unittest.TestCase):
         code, result = self.invoke("opus", extra=["--host", "claude"])
         self.assert_answer(code, result)
         self.assertIs(result["same_family"], True)
+        code, result = self.invoke("opus", extra=["--host", "codex"])
+        self.assert_answer(code, result)
+        self.assertIs(result["same_family"], False)
 
     def test_consult_only_agent_cannot_write(self):
         self.configure(agents={"rev": {"seat": "codex", "roles": ["consult"]}})

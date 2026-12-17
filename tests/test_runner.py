@@ -648,6 +648,23 @@ class RunnerTests(unittest.TestCase):
         _, record, _, _ = self.invoke(mode="inspect", extra=("--base", self.base))
         self.assertEqual(record["roles"]["inspector"], "codex")
 
+    def test_inspector_is_chosen_against_the_agent_that_reviewed(self):
+        self.configure(seats=["claude", "codex", "gemini"], agents={"cx": {"seat": "codex", "model": "gpt-x"}})
+        code, review, approval, _ = self.invoke(extra=("--reviewer", "cx"))
+        self.assertEqual((code, review["agent"], review["provider"]), (0, "cx", "codex"))
+        (self.repo / "new.py").write_text("print(1)\n")
+        code, record, _, _ = self.invoke(mode="inspect", extra=("--base", self.base, "--approval", str(approval)))
+        self.assertEqual(code, 0, record)
+        self.assertEqual((record["roles"]["reviewer"], record["roles"]["inspector"]), ("cx", "gemini"))
+
+    def test_a_consult_only_agent_cannot_be_the_builder(self):
+        self.configure(agents={"ro": {"seat": "codex", "roles": ["consult"]}})
+        code, record, _, error = self.invoke(mode="build", extra=(
+            "--builder", "ro", "--unreviewed-spec", "--proof", "python -m unittest"))
+        self.assertEqual((code, record), (1, None))
+        self.assertIn("not allowed to build", error)
+        self.assertFalse((self.repo / "built.py").exists())
+
     def test_a_guest_cannot_call_guests_and_children_are_marked(self):
         with patch.dict(os.environ, {"COUNCIL_GUEST": "1"}):
             code, record, _, error = self.invoke()
@@ -1064,6 +1081,16 @@ class AgentRoleTests(unittest.TestCase):
     def test_unknown_name_is_a_runerror(self):
         with self.assertRaises(runner.RunError):
             runner.resolve_roles("claude", reviewer="ghost", config=self.CONFIG)
+
+    def test_an_agent_can_be_the_builder_and_the_inspector_avoids_its_family(self):
+        roles = runner.resolve_roles("claude", builder="codex-fast", config=self.CONFIG)
+        self.assertEqual((roles["builder"], roles["reviewer"], roles["inspector"]),
+                         ("codex-fast", "codex", "gemini"))
+        self.assertEqual(roles.get("same_family"), None)
+
+    def test_a_gemini_agent_is_not_a_delegated_builder(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", builder="agy-pro", config=self.CONFIG)
 
 
 class AgentSetupTests(unittest.TestCase):
