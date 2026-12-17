@@ -68,6 +68,7 @@ invocation.write_text(json.dumps({
     'env_config': os.environ.get('OPENCODE_CONFIG'),
     'env_project_config_off': os.environ.get('OPENCODE_DISABLE_PROJECT_CONFIG'),
     'env_no_spawn': os.environ.get('COPILOT_ALLOW_PROCESS_SPAWN'),
+                'env_copilot': {k: v for k, v in os.environ.items() if k.startswith('COPILOT_')},
 }), encoding='utf-8')
 case = os.environ['FAKE_CASE']
 if case == 'timeout':
@@ -322,6 +323,22 @@ class AskTests(unittest.TestCase):
         self.assertGreater(order.index(("edit", fwd_path(self.project) + "/**", "deny")), allow)
         self.assertIn(("shell", "*", "deny"), order)
 
+    def test_a_write_folder_holding_a_link_that_leaves_it_is_refused_for_every_seat(self):
+        write = self.root / "w-links"
+        outside = self.root / "outside-target"
+        write.mkdir()
+        outside.mkdir()
+        os.symlink(outside, write / "escape")
+        for seat in ("opencode", "codex"):
+            with self.subTest(seat=seat):
+                code, result = self.invoke(seat, extra=["--write", str(write)])
+                self.assert_refused(code, result, "symlink")
+                self.assertIn("escape", result["error"])
+        (write / "escape").unlink()
+        os.symlink(write / "inner.txt", write / "inner-link")        # stays inside: fine
+        code, result = self.invoke("opencode", extra=["--write", str(write)])
+        self.assert_answer(code, result)
+
     def test_opencode_follow_up_continues_the_same_session(self):
         code, first = self.invoke("opencode")
         self.assert_answer(code, first)
@@ -389,7 +406,12 @@ class AskTests(unittest.TestCase):
         rec = self.invocation_record()
         argv = rec["argv"]
         self.assertEqual(rec["env_no_spawn"], "0")
-        self.assertEqual(sorted(option_values(argv, "--deny-tool")), ["memory", "shell", "write"])
+        self.assertEqual(sorted(option_values(argv, "--deny-tool")),
+                         sorted(["memory", "shell", "write", "url", "read(.env)", "read(.env.*)", "read(*.env)"]))
+        self.assertIn("--disallow-temp-dir", argv)
+        self.assertEqual(rec["env_copilot"]["COPILOT_ALLOW_ALL"], "false")
+        self.assertEqual(rec["env_copilot"]["COPILOT_PLUGIN_DIR_ONLY"], "true")
+        self.assertEqual(rec["env_copilot"]["COPILOT_AUTO_UPDATE"], "false")
         for bad in ("--allow-all", "--allow-all-tools", "--yolo", "--allow-all-paths", "--allow-tool"):
             self.assertNotIn(bad, argv)
         self.assertEqual(option_values(argv, "--max-ai-credits"), ["30"])

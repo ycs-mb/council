@@ -888,6 +888,12 @@ def work(a):
         if write and (inside(run_dir, write) or inside(write, run_dir)):
             raise Fail(f"the run folder {run_dir} and the write folder {fwd(write)} overlap, so the guest could "
                        "edit the runner's own records. Keep the two apart.")
+        if write and Path(write).is_dir():
+            links = seats_new.escaping_symlinks(write)
+            if links:
+                raise Fail(f"the write folder {fwd(write)} holds a symlink that points outside it "
+                           f"({links[0]}), so a write through it would change files elsewhere. "
+                           "Remove the link or give a folder without one.")
         setup = guest_setup(a)
         if seat == "codex" and setup in (None, "locked"):
             project = codex_project_config(write or meta["cwd"])

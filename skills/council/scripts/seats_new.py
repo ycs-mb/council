@@ -40,7 +40,8 @@ def opencode_config(read_dirs, write_dir, workdir=None):
     its absolute path.
     """
     base = [_rule(a, "*", "deny") for a in DENY_ALL]
-    reads = [_rule("read", "*", "allow"), _rule("glob", "*", "allow"), _rule("grep", "*", "allow")]
+    # No `grep`: it is ripgrep with hidden files on, so it would read the .env files the rules below deny.
+    reads = [_rule("read", "*", "allow"), _rule("glob", "*", "allow")]
     for d in read_dirs:
         reads += [_rule("external_directory", s + "/**", "allow") for s in _spellings(d)]
     # The broad read allow above would also lift the default protection of .env files.
@@ -54,8 +55,19 @@ def opencode_config(read_dirs, write_dir, workdir=None):
         if workdir and os.path.realpath(workdir) == os.path.realpath(write_dir):
             edits.append(_rule("edit", "**", "allow"))
             for d in read_dirs:
-                edits += [_rule("edit", s + "/**", "deny") for s in _spellings(d)
-                          if os.path.realpath(s) != os.path.realpath(write_dir)]
+                real = os.path.realpath(d)
+                if real == os.path.realpath(write_dir):
+                    continue
+                edits += [_rule("edit", s + "/**", "deny") for s in _spellings(d)]
+                # Inside the starting folder a path is matched relative to it, so a read folder that sits
+                # in the write folder is only protected by its relative path (the absolute deny never applies).
+                rel = os.path.relpath(real, os.path.realpath(write_dir))
+                if not rel.startswith(".."):
+                    edits.append(_rule("edit", rel.replace(os.sep, "/") + "/**", "deny"))
+        # Git data in the write folder is never the guest's to change (hooks and config run later, outside it).
+        for w in _spellings(write_dir):
+            edits += [_rule("edit", w + "/.git/**", "deny"), _rule("edit", w + "/.git", "deny")]
+        edits += [_rule("edit", ".git/**", "deny"), _rule("edit", ".git", "deny"), _rule("edit", "**/.git/**", "deny")]
         agents["council-build"] = {"description": "Council builder held to one folder", "mode": "primary",
                                    "permissions": base + reads + secrets + edits}
     return {"$schema": "https://opencode.ai/config.json",
@@ -78,6 +90,22 @@ def opencode_args(*, model, agent, brief, session):
     if session:
         argv += ["--session", session]
     return argv + [OPENCODE_POINTER.format(brief=brief)]
+
+
+def escaping_symlinks(folder):
+    """Every symlink under `folder` whose target is not inside it (or does not exist). A write round
+    through such a link would change files outside the folder the guest was given."""
+    root = os.path.realpath(folder)
+    found = []
+    for here, dirs, files in os.walk(folder, followlinks=False):
+        for name in dirs + files:
+            path = os.path.join(here, name)
+            if os.path.islink(path):
+                target = os.path.realpath(path)
+                if target != root and not target.startswith(root + os.sep):
+                    found.append(path)
+        # a link to a folder is listed in dirs but never descended into (followlinks=False)
+    return found
 
 
 def extract_review(text):
@@ -165,15 +193,25 @@ COPILOT_POINTER = ("Read the file {brief} with your view tool and follow it exac
                    "ask questions. A refused call returns an error: note it and carry on.")
 # Copilot refuses a lower cap at launch ("Use at least 30 AI credits"), checked live on 1.0.128.
 COPILOT_MIN_CREDITS = 30
-# Verified live: with this set, the user's plugin MCP server could not start, and nothing else spawned.
-COPILOT_ENV = {"COPILOT_ALLOW_PROCESS_SPAWN": "0"}
+# ALLOW_PROCESS_SPAWN was verified live: the user's plugin MCP server could not start, and nothing else
+# spawned. The others are named in `copilot help environment` for 1.0.128: ALLOW_ALL=false overrides an
+# inherited allow-all (exactly "true" would also trust the folder and load its hooks), PLUGIN_DIR_ONLY turns
+# off automatic plugin discovery, AUTO_UPDATE=false stops a download at launch.
+COPILOT_ENV = {"COPILOT_ALLOW_PROCESS_SPAWN": "0", "COPILOT_ALLOW_ALL": "false",
+               "COPILOT_PLUGIN_DIR_ONLY": "true", "COPILOT_AUTO_UPDATE": "false"}
+# `read(.env)` matches a file of that name in any folder; `url` is every URL the shell and web tools could fetch.
+COPILOT_DENY = ("shell", "write", "memory", "url", "read(.env)", "read(.env.*)", "read(*.env)")
+# The only tools the model is offered: the file viewer and a file-name finder (names as listed live).
+COPILOT_TOOLS = ("view", "glob")
 
 
 def copilot_args(*, model, brief, run_dir, repo, read_dirs, session, max_credits):
     argv = ["-p", COPILOT_POINTER.format(brief=brief), "-C", repo, "--output-format", "json",
             "--no-ask-user", "--no-custom-instructions", "--disable-builtin-mcps", "--no-auto-update",
-            "--deny-tool", "shell", "--deny-tool", "write", "--deny-tool", "memory",
-            "--session-id", session]
+            "--disallow-temp-dir", "--session-id", session]
+    for rule in COPILOT_DENY:
+        argv += ["--deny-tool", rule]
+    argv += ["--available-tools", *COPILOT_TOOLS]
     for d in list(read_dirs) + [run_dir]:
         argv += ["--add-dir", d]
     if model:

@@ -1,8 +1,10 @@
 """Pure helpers for the opencode and copilot seats, tested without subprocesses."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -55,7 +57,8 @@ class OpenCodeConfigTests(unittest.TestCase):
         cfg = seats_new.opencode_config(read_dirs=["/p"], write_dir="/w")
         rules = cfg["agents"]["council-build"]["permissions"]
         edits = [(r["resource"], r["effect"]) for r in rules if r["action"] == "edit"]
-        self.assertEqual(edits, [("*", "deny"), ("/w/**", "allow")])
+        self.assertEqual(edits[:2], [("*", "deny"), ("/w/**", "allow")])
+        self.assertTrue(all(effect == "deny" for _, effect in edits[2:]))       # only the .git denies follow
         self.assertIn(("shell", "*", "deny"), triples(rules))
         self.assertIn(("execute", "*", "deny"), triples(rules))
 
@@ -71,6 +74,41 @@ class OpenCodeConfigTests(unittest.TestCase):
         # a read-only agent never gets an edit allow, with or without a workdir
         review = seats_new.opencode_config(["/p"], None, workdir="/p")["agents"]["council-review"]["permissions"]
         self.assertNotIn("edit", {r["action"] for r in review if r["effect"] == "allow"})
+
+    def test_neither_agent_is_given_grep(self):
+        # ripgrep searches hidden files, so a `grep *` allow would read .env files the read denies cover
+        cfg = seats_new.opencode_config(["/p"], "/w", workdir="/w")
+        for name in ("council-review", "council-build"):
+            rules = cfg["agents"][name]["permissions"]
+            self.assertNotIn(("grep", "*", "allow"), triples(rules), name)
+            self.assertIn(("read", "*", "allow"), triples(rules))
+            self.assertIn(("glob", "*", "allow"), triples(rules))
+            self.assertEqual([r for r in rules if r["action"] == "grep" and r["effect"] == "allow"], [])
+
+    def test_a_read_folder_inside_the_write_folder_is_denied_by_its_relative_path(self):
+        # Verified live: inside the starting folder paths match relative, so an absolute deny never applies.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve() / "w"
+            (work / "ref" / "deep").mkdir(parents=True)
+            cfg = seats_new.opencode_config(read_dirs=[str(work / "ref"), str(work / "ref" / "deep"), "/elsewhere"],
+                                            write_dir=str(work), workdir=str(work))
+        order = triples(cfg["agents"]["council-build"]["permissions"])
+        allow = order.index(("edit", "**", "allow"))
+        for rel in ("ref/**", "ref/deep/**"):
+            self.assertGreater(order.index(("edit", rel, "deny")), allow, rel)
+        self.assertNotIn(("edit", "./**", "deny"), order)
+        self.assertNotIn(("edit", "../**", "deny"), order)
+
+    def test_the_write_folders_own_git_data_is_never_editable(self):
+        for workdir in ("/w", "/p"):
+            cfg = seats_new.opencode_config(read_dirs=["/p"], write_dir="/w", workdir=workdir)
+            order = triples(cfg["agents"]["council-build"]["permissions"])
+            last_allow = max(i for i, t in enumerate(order) if t[0] == "edit" and t[2] == "allow")
+            wanted = [("edit", ".git/**", "deny"), ("edit", ".git", "deny"), ("edit", "**/.git/**", "deny"),
+                      ("edit", "/w/.git/**", "deny"), ("edit", "/w/.git", "deny")]
+            for item in wanted:
+                self.assertIn(item, order, (workdir, item))
+                self.assertGreater(order.index(item), last_allow, (workdir, item))
 
     def test_workdir_that_is_not_the_write_folder_gets_no_relative_allow(self):
         order = triples(seats_new.opencode_config(["/p"], "/w", workdir="/p")["agents"]["council-build"]["permissions"])
@@ -187,7 +225,13 @@ class CopilotTests(unittest.TestCase):
         for flag in ("--no-ask-user", "--no-custom-instructions", "--disable-builtin-mcps", "--no-auto-update"):
             self.assertIn(flag, argv)
         denied = [argv[i + 1] for i, x in enumerate(argv) if x == "--deny-tool"]
-        self.assertEqual(sorted(denied), ["memory", "shell", "write"])
+        self.assertEqual(sorted(denied), sorted(["memory", "shell", "write", "url", "read(.env)", "read(.env.*)",
+                                                 "read(*.env)"]))
+        self.assertIn("--disallow-temp-dir", argv)
+        # a whitelist of the two read tools, not only deny lists (names from the live tool list)
+        tools = argv[argv.index("--available-tools") + 1:]
+        self.assertEqual(tools[:2], ["view", "glob"])
+        self.assertTrue(tools[2].startswith("--"))
         self.assertEqual(argv[argv.index("--output-format") + 1], "json")
         self.assertEqual(argv[argv.index("--max-ai-credits") + 1], "50")
         self.assertEqual(argv[argv.index("--session-id") + 1], self.SESSION)
@@ -208,7 +252,11 @@ class CopilotTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("--model") + 1], "m")
 
     def test_env_blocks_every_child_process(self):
-        self.assertEqual(seats_new.COPILOT_ENV, {"COPILOT_ALLOW_PROCESS_SPAWN": "0"})
+        self.assertEqual(seats_new.COPILOT_ENV, {
+            "COPILOT_ALLOW_PROCESS_SPAWN": "0",     # verified live: the user's plugin MCP server could not start
+            "COPILOT_ALLOW_ALL": "false",           # overrides an inherited allow-all (it would also trust the folder)
+            "COPILOT_PLUGIN_DIR_ONLY": "true",      # no automatic plugin discovery
+            "COPILOT_AUTO_UPDATE": "false"})
 
     def test_parse_fixture(self):
         got = seats_new.parse_copilot(fixture("copilot-read.jsonl"))
@@ -242,3 +290,32 @@ class CopilotTests(unittest.TestCase):
             {"type": "result", "sessionId": "s", "exitCode": 0, "usage": {}}))
         got = seats_new.parse_copilot(stream)
         self.assertEqual((got["text"], got["model"], got["error"]), ("second", "m", None))
+
+
+class SymlinkTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name).resolve()
+        self.work = self.base / "w"
+        (self.work / "sub").mkdir(parents=True)
+        (self.base / "outside").mkdir()
+        (self.base / "outside" / "f.txt").write_text("x", encoding="utf-8")
+
+    def test_a_clean_folder_and_links_that_stay_inside_pass(self):
+        (self.work / "a.txt").write_text("a", encoding="utf-8")
+        os.symlink("a.txt", self.work / "sub" / "alias")
+        os.symlink(self.work / "sub", self.work / "subdir-link")
+        self.assertEqual(seats_new.escaping_symlinks(self.work), [])
+
+    def test_links_that_leave_the_folder_are_found_whether_to_a_file_a_folder_or_nothing(self):
+        os.symlink(self.base / "outside" / "f.txt", self.work / "sub" / "file-link")
+        os.symlink(self.base / "outside", self.work / "dir-link")
+        os.symlink("/nonexistent-target-xyz", self.work / "dangling")
+        os.symlink("../../outside", self.work / "sub" / "relative-link")
+        found = seats_new.escaping_symlinks(self.work)
+        self.assertEqual(sorted(Path(p).name for p in found), ["dangling", "dir-link", "file-link", "relative-link"])
+
+    def test_a_link_to_the_folder_itself_is_inside(self):
+        os.symlink(self.work, self.work / "sub" / "up")
+        self.assertEqual(seats_new.escaping_symlinks(self.work), [])

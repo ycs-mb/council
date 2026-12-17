@@ -734,7 +734,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(seen["spawn"], "0")
         argv = seen["argv"]
         self.assertEqual(sorted(argv[i + 1] for i, x in enumerate(argv) if x == "--deny-tool"),
-                         ["memory", "shell", "write"])
+                         sorted(["memory", "shell", "write", "url", "read(.env)", "read(.env.*)", "read(*.env)"]))
+        self.assertIn("--available-tools", argv)
         self.assertEqual(argv[argv.index("--max-ai-credits") + 1], "40")
         self.assertEqual(argv[argv.index("--model") + 1], "kimi-pro")
         self.assertEqual(record["session_id"], argv[argv.index("--session-id") + 1])
