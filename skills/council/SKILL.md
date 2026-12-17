@@ -59,7 +59,7 @@ python SCRIPTS/runner.py setup --host <host> --add-agent <name> --seat <seat> --
 python SCRIPTS/runner.py setup --host <host> --remove-agent <name>
 ```
 
-Same family is judged by model family, not seat name. Opus reviewing for a Sonnet host is still a second look, not an outside view, so Council reports `same_family` and refuses it unless the user saved a same-family guest. A `consult`-only agent cannot be given `--write` or build.
+Same family is judged by model family, not seat name. Opus reviewing for a Sonnet host is a second look, not an outside view. `runner.py` refuses a same-family reviewer or inspector unless the user saved a same-family guest. `ask.py` does not refuse; it reports `same_family: true` in its result, and you must say so to the user. A `consult`-only agent cannot be given `--write` or build, and a run keeps the roles it started with: naming another agent or seat on a continued run is refused. Only a seat that runs many families may set `--family` on an agent; Claude, Codex and Gemini agents always keep their seat's family.
 
 ## The four levels
 
