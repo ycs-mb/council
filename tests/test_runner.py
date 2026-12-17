@@ -1102,9 +1102,10 @@ class AgentSetupTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def main(self, *argv):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = runner.main(list(argv))
+        self.stderr = err.getvalue()
         return code, out.getvalue()
 
     def test_add_list_remove(self):
@@ -1127,6 +1128,36 @@ class AgentSetupTests(unittest.TestCase):
         self.assertEqual(list(report["agents"]), ["ok-one"])
         self.assertIn("seat must be one of", report["skipped"]["broken"])
         self.assertIn("family", report["skipped"]["liar"])
+
+    def test_names_are_lowercased(self):
+        self.assertEqual(self.main("setup", "--host", "claude", "--add-agent", "Opus-X", "--seat", "codex",
+                                   "--roles", "consult")[0], 0)
+        self.assertIn("opus-x", json.loads(self.main("agents")[1])["agents"])
+        self.assertEqual(self.main("setup", "--host", "claude", "--remove-agent", "OPUS-X")[0], 0)
+        self.assertEqual(json.loads(self.main("agents")[1])["agents"], {})
+
+    def test_setup_refuses_contradictory_or_mixed_agent_flags(self):
+        base = ("setup", "--host", "claude")
+        for extra in (("--add-agent", "a", "--seat", "codex", "--remove-agent", "a"),
+                      ("--add-agent", "a", "--seat", "codex", "--default-guest", "codex"),
+                      ("--remove-agent", "a", "--seats", "claude,codex"),
+                      ("--add-agent", "a", "--seat", "codex", "--build-connectors", "on"),
+                      ("--remove-agent", "a", "--windows-claude-login", "on")):
+            with self.subTest(extra=extra):
+                code, _ = self.main(*base, *extra)
+                self.assertEqual(code, 1)
+                self.assertIn("setup", self.stderr)
+        self.assertFalse((Path(self.temp.name) / "config.json").exists())
+
+    def test_an_agent_named_like_an_alias_for_another_seat_warns_but_is_saved(self):
+        code, out = self.main("setup", "--host", "claude", "--add-agent", "anthropic", "--seat", "codex")
+        self.assertEqual(code, 0)
+        self.assertIn("alias", self.stderr)
+        self.assertIn("anthropic", json.loads(out)["agents"])
+        self.assertIn("alias", " ".join(json.loads(out)["warnings"]))
+        code, out = self.main("setup", "--host", "claude", "--add-agent", "opus", "--seat", "claude")
+        self.assertEqual((code, self.stderr), (0, ""))
+        self.assertNotIn("warnings", json.loads(out))
 
     def test_bad_agent_changes_nothing(self):
         code, _ = self.main("setup", "--host", "claude", "--add-agent", "Bad Name", "--seat", "codex")

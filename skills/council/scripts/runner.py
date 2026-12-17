@@ -973,6 +973,14 @@ def save_setup(args) -> dict:
 
 
 def save_agent(args) -> dict:
+    if args.add_agent and args.remove_agent:
+        raise RunError("setup: --add-agent and --remove-agent cannot be used together. Run them one at a time.")
+    mixed = [flag for flag, value in (("--default-guest", args.default_guest), ("--seats", args.seats),
+                                      ("--build-connectors", args.build_connectors),
+                                      ("--windows-claude-login", args.windows_claude_login)) if value is not None]
+    if mixed:
+        raise RunError(f"setup: {', '.join(mixed)} cannot be combined with --add-agent or --remove-agent, "
+                       "which change only the roster. Run them as separate setup calls.")
     config = load_config(for_update=True)
     try:
         if args.remove_agent:
@@ -989,7 +997,24 @@ def save_agent(args) -> dict:
         raise RunError(str(exc)) from None
     config.setdefault("version", 1)
     save_config(config)
-    return {"agents": {n: roster.resolve(n, config) for n in roster.agents(config)}}
+    report = {"agents": {n: roster.resolve(n, config) for n in roster.agents(config)}}
+    if args.add_agent and (clash := alias_clash(args.add_agent, args.seat)):
+        report["warnings"] = [clash]
+        print(f"claudex-loop: warning: {clash}", file=sys.stderr)
+    return report
+
+
+def alias_clash(name: str, seat: str) -> str | None:
+    """ask.py tries a roster name before its aliases, so a clash is allowed, but worth saying."""
+    try:
+        import ask
+    except ImportError:
+        return None
+    other = ask.ALIASES.get(name)
+    if other and other != seat:
+        return (f"agent '{name}' is also an ask.py alias for the {other} seat; the agent wins, so "
+                f"`ask.py {name}` now means your {seat} agent, not {other}.")
+    return None
 
 
 def agents_report() -> dict:
@@ -1005,24 +1030,24 @@ def main(argv=None) -> int:
     parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup", "agents"))
     parser.add_argument("--host", choices=PROVIDERS,
                         help="Actual host of the user conversation; do not infer from installed binaries.")
-    parser.add_argument("--builder", help="Builder: a seat or an agent name.")
-    parser.add_argument("--reviewer", help="Plan reviewer (a seat or an agent name); default is the saved guest.")
-    parser.add_argument("--inspector", help="Final inspector (a seat or an agent name); never the builder.")
+    parser.add_argument("--builder", type=str.lower, help="Builder: a seat or an agent name.")
+    parser.add_argument("--reviewer", type=str.lower, help="Plan reviewer (a seat or an agent name); default is the saved guest.")
+    parser.add_argument("--inspector", type=str.lower, help="Final inspector (a seat or an agent name); never the builder.")
     parser.add_argument("--default-guest", choices=PROVIDERS, help="setup: the outside agent to use by default.")
     parser.add_argument("--windows-claude-login", choices=("auto", "on", "off"),
                         help="setup: native Claude Code can use an existing Windows login when signed out (auto by default).")
     parser.add_argument("--build-connectors", choices=("on", "off"),
                         help="setup: whether a guest that builds gets the user's MCP servers and connectors.")
     parser.add_argument("--seats", help="setup: comma-separated providers that take part (default: installed).")
-    parser.add_argument("--add-agent", help="setup: add or replace a named agent in the roster.")
-    parser.add_argument("--remove-agent", help="setup: remove a named agent from the roster.")
+    parser.add_argument("--add-agent", type=str.lower, help="setup: add or replace a named agent in the roster.")
+    parser.add_argument("--remove-agent", type=str.lower, help="setup: remove a named agent from the roster.")
     parser.add_argument("--seat", help="setup --add-agent: which CLI the agent runs on.")
     parser.add_argument("--roles", help="setup --add-agent: comma-separated consult,build.")
     parser.add_argument("--cost", choices=roster.COSTS, help="setup --add-agent: cost tier.")
     parser.add_argument("--good-for", help="setup --add-agent: comma-separated task words.")
     parser.add_argument("--family", help="setup --add-agent: override the family inferred from the model.")
     parser.add_argument("--max-credits", type=int, help="setup --add-agent: per-call credit cap (copilot).")
-    parser.add_argument("--provider", help="A seat or an agent name.")
+    parser.add_argument("--provider", type=str.lower, help="A seat or an agent name.")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--plan", default="PLAN.md")
     parser.add_argument("--model", help="Explicit model override; omitted means provider CLI default.")
