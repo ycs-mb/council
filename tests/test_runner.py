@@ -1138,6 +1138,23 @@ class AgentSetupTests(unittest.TestCase):
         self.assertIn("seat must be one of", report["skipped"]["broken"])
         self.assertIn("family", report["skipped"]["liar"])
 
+    def test_agents_show_today_and_drop_an_agent_whose_quota_ran_out(self):
+        (Path(self.temp.name) / "config.json").write_text(json.dumps({"agents": {
+            "codex-fast": {"seat": "codex"}, "agy-pro": {"seat": "gemini"}}}), encoding="utf-8")
+        runner.usage.record({"agent": "codex-fast", "seat": "codex", "ok": True, "seconds": 3})
+        runner.usage.record({"agent": "codex-fast", "seat": "codex", "ok": False, "error": "429 rate limit"})
+        report = json.loads(self.main("agents")[1])
+        fast, pro = report["agents"]["codex-fast"], report["agents"]["agy-pro"]
+        self.assertEqual((fast["today"]["calls"], fast["today"]["quota_hit"], fast["available"]), (2, True, False))
+        self.assertEqual((pro["today"], pro["available"]), ({}, True))
+        self.assertEqual(report["seats_today"]["codex"], {})        # the agent's calls are not the bare seat's
+        self.assertEqual(set(report["seats_today"]), {"claude", "codex", "gemini"})
+
+    def test_a_bare_seat_call_with_a_quota_hit_shows_under_seats_today(self):
+        runner.usage.record({"agent": None, "seat": "gemini", "ok": False, "error": "quota exceeded"})
+        report = json.loads(self.main("agents")[1])
+        self.assertTrue(report["seats_today"]["gemini"]["quota_hit"])
+
     def test_names_are_lowercased(self):
         self.assertEqual(self.main("setup", "--host", "claude", "--add-agent", "Opus-X", "--seat", "codex",
                                    "--roles", "consult")[0], 0)

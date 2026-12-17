@@ -1025,9 +1025,16 @@ def alias_clash(name: str, seat: str) -> str | None:
 
 def agents_report() -> dict:
     config = load_config()
+    today = usage.summary()
+    listed = {}
+    for name in roster.agents(config):
+        info = roster.resolve(name, config)
+        info["today"] = today.get(name, {})
+        info["available"] = not info["today"].get("quota_hit")
+        listed[name] = info
     return {"config_path": str(council_home() / "config.json"),
             "seats": {s: {"name": i["name"], "family": i["family"]} for s, i in roster.SEATS.items()},
-            "agents": {n: roster.resolve(n, config) for n in roster.agents(config)},
+            "agents": listed, "seats_today": {s: today.get(s, {}) for s in roster.SEATS},
             "skipped": roster.check_agents(config)[1]}
 
 
