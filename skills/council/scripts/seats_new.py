@@ -77,3 +77,17 @@ def opencode_args(*, model, agent, brief, session):
     if session:
         argv += ["--session", session]
     return argv + [OPENCODE_POINTER]
+
+
+def extract_review(text):
+    """The last JSON object in a reply that has a "verdict". json.JSONDecoder.raw_decode handles
+    strings containing braces; every '{' is tried from the end and the first dict that parses wins."""
+    decoder = json.JSONDecoder()
+    for start in reversed([m.start() for m in re.finditer(r"\{", text)]):
+        try:
+            value, _ = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and "verdict" in value:
+            return value
+    raise ValueError("no JSON review object in the reply")

@@ -96,3 +96,28 @@ class OpenCodeConfigTests(unittest.TestCase):
         self.assertEqual(env["OPENCODE_CONFIG"], "/run/r1-opencode.json")
         self.assertEqual(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
         self.assertEqual(env["OPENCODE_DISABLE_CLAUDE_CODE"], "1")
+
+
+REVIEW = {"verdict": "APPROVED", "summary": "ok", "findings": [], "coverage": ["a.py"], "limitations": []}
+
+
+class ExtractReviewTests(unittest.TestCase):
+    def test_last_json_object_wins(self):
+        text = "thinking {\"not\": \"it\"}\n```json\n" + json.dumps(REVIEW) + "\n```\n"
+        self.assertEqual(seats_new.extract_review(text), REVIEW)
+
+    def test_braces_inside_strings_do_not_confuse_it(self):
+        review = dict(REVIEW, summary="uses {curly} braces")
+        self.assertEqual(seats_new.extract_review("x " + json.dumps(review)), review)
+
+    def test_no_json_raises(self):
+        with self.assertRaises(ValueError):
+            seats_new.extract_review("no review here")
+
+    def test_an_object_without_a_verdict_is_not_a_review(self):
+        with self.assertRaises(ValueError):
+            seats_new.extract_review('{"summary": "x"}')
+
+    def test_a_nested_object_is_not_taken_for_the_review(self):
+        review = dict(REVIEW, findings=[{"id": "F1", "severity": "low", "path": "a", "evidence": "e", "fix": "f"}])
+        self.assertEqual(seats_new.extract_review(json.dumps(review)), review)
