@@ -996,7 +996,8 @@ def agents_report() -> dict:
     config = load_config()
     return {"config_path": str(council_home() / "config.json"),
             "seats": {s: {"name": i["name"], "family": i["family"]} for s, i in roster.SEATS.items()},
-            "agents": {n: roster.resolve(n, config) for n in roster.agents(config)}}
+            "agents": {n: roster.resolve(n, config) for n in roster.agents(config)},
+            "skipped": roster.check_agents(config)[1]}
 
 
 def main(argv=None) -> int:

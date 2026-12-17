@@ -91,18 +91,25 @@ def validate_agent(name: str, entry) -> dict:
     return clean
 
 
-def agents(config: dict) -> dict:
-    """The valid roster entries. A broken entry is skipped, never guessed at."""
+def check_agents(config: dict) -> tuple[dict, dict]:
+    """(valid entries, {name: why it was skipped}). A broken entry is never guessed at."""
     raw = config.get("agents") if isinstance(config, dict) else None
+    if raw is None:
+        return {}, {}
     if not isinstance(raw, dict):
-        return {}
-    found = {}
+        return {}, {"agents": "config 'agents' is not an object; fix config.json by hand"}
+    valid, errors = {}, {}
     for name, entry in raw.items():
         try:
-            found[name] = validate_agent(name, entry)
-        except ValueError:
-            continue
-    return found
+            valid[name] = validate_agent(name, entry)
+        except ValueError as exc:
+            errors[name] = str(exc)
+    return valid, errors
+
+
+def agents(config: dict) -> dict:
+    """The valid roster entries."""
+    return check_agents(config)[0]
 
 
 def resolve(name: str, config: dict) -> dict:

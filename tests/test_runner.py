@@ -1092,6 +1092,15 @@ class AgentSetupTests(unittest.TestCase):
         self.assertEqual(self.main("setup", "--host", "claude", "--remove-agent", "oc-kimi")[0], 0)
         self.assertNotIn("oc-kimi", json.loads(self.main("agents")[1])["agents"])
 
+    def test_agents_lists_entries_that_were_skipped_with_the_error(self):
+        (Path(self.temp.name) / "config.json").write_text(json.dumps({"agents": {
+            "ok-one": {"seat": "codex"}, "broken": {"seat": "nope"}, "liar": {"seat": "claude", "family": "gemini"}}}),
+            encoding="utf-8")
+        report = json.loads(self.main("agents")[1])
+        self.assertEqual(list(report["agents"]), ["ok-one"])
+        self.assertIn("seat must be one of", report["skipped"]["broken"])
+        self.assertIn("family", report["skipped"]["liar"])
+
     def test_bad_agent_changes_nothing(self):
         code, _ = self.main("setup", "--host", "claude", "--add-agent", "Bad Name", "--seat", "codex")
         self.assertEqual(code, 1)

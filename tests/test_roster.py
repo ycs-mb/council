@@ -101,6 +101,14 @@ class ResolveTests(unittest.TestCase):
         for config in ({}, {"agents": []}, {"agents": None}):
             self.assertEqual(roster.agents(config), {})
 
+    def test_check_agents_reports_what_it_skipped_and_why(self):
+        valid, errors = roster.check_agents(CONFIG)
+        self.assertEqual(sorted(valid), ["haiku", "opus"])
+        self.assertIn("seat must be one of", errors["broken"])
+        self.assertIn("seat must be one of", errors["also-broken"])
+        self.assertEqual(roster.check_agents({"agents": [1]})[1].keys(), {"agents"})
+        self.assertEqual(roster.check_agents({}), ({}, {}))
+
     def test_names_lists_seats_then_agents(self):
         self.assertEqual(roster.names(CONFIG), ["claude", "codex", "gemini", "haiku", "opus"])
 
