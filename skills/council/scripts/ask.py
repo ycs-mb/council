@@ -760,7 +760,7 @@ def work(a):
             if not seat:
                 raise Fail("name a seat (codex, gemini or claude), or pass --host to use the saved default guest; "
                            "`runner.py seats` shows what is installed and saved")
-            if any(x.name not in ("round.lock", "host.pid") for x in run_dir.iterdir()):
+            if any(x.name not in ("round.lock", "host.pid", "writing.json") for x in run_dir.iterdir()):
                 raise Fail(f"{run_dir} is not empty and holds no run record; give a new or empty folder for a new run")
             cwd = Path(a.cwd or os.getcwd())
             if not cwd.is_dir():
@@ -804,21 +804,21 @@ def work(a):
         # record anything: a refused round leaves no folder behind and no trace in the run record.
         automatic = a.write == "auto"
         via_worktree = a.write == "worktree"
+        planned = None
         if via_worktree:
             if seat == "gemini" and not CONFIG.get("gemini_worktrees"):
                 raise Fail("gemini in a worktree has not been verified to stay out of the main repository's "
                            ".git folder; use --write auto")
             if meta.get("worktree"):
-                if not Path(meta["worktree"]["path"]).is_dir():
-                    raise Fail(f"the worktree of this run ({meta['worktree']['path']}) was removed; start a new run")
+                a.write = meta["worktree"]["path"]
             else:
+                # Only planned here: the folder is made after every refusal below has passed.
                 try:
-                    meta["worktree"] = worktrees.create(meta["cwd"], agent=meta.get("agent") or seat,
-                                                        label=a.label or brief_src.stem,
-                                                        with_uncommitted=a.with_uncommitted)
+                    planned = worktrees.plan(meta["cwd"], agent=meta.get("agent") or seat,
+                                             label=a.label or brief_src.stem)
                 except worktrees.WorktreeError as e:
                     raise Fail(f"cannot make a worktree: {e}")
-            a.write = meta["worktree"]["path"]
+                a.write = planned["path"]
         write = None
         if automatic:
             # A folder outside every project: safe for any seat, and the only confined choice for gemini.
@@ -827,6 +827,17 @@ def work(a):
                 f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{seat}-{slug(a.label or brief_src.stem)}-{secrets.token_hex(2)}")
         elif a.write:
             write = a.write
+        if write and meta.get("worktree") and Path(write).resolve() == Path(meta["worktree"]["path"]).resolve():
+            # A guest can rewrite a worktree's .git; never start another round in one that was.
+            try:
+                problem = worktrees.tampered(meta["worktree"]) if Path(write).is_dir() else "it was removed"
+            except worktrees.WorktreeError as e:
+                problem = str(e)
+            if problem:
+                raise Fail(f"the worktree of this run ({fwd(write)}) cannot be used again: {problem}; start a new run")
+        if write:
+            # Claim the folder before checking for rivals, so two rounds starting together see each other.
+            (run_dir / "writing.json").write_text(json.dumps({"write": str(Path(write).resolve())}), encoding="utf-8")
         if write and not automatic and not via_worktree:
             busy = worktrees.busy_writers(write, exclude=run_dir)
             if busy:
@@ -855,6 +866,13 @@ def work(a):
             a.write = write
             if automatic:
                 meta["auto_write_dir"] = write
+            if planned:
+                try:
+                    meta["worktree"] = worktrees.create(meta["cwd"], agent=meta.get("agent") or seat,
+                                                        label=a.label or brief_src.stem,
+                                                        with_uncommitted=a.with_uncommitted, planned=planned)
+                except worktrees.WorktreeError as e:
+                    raise Fail(f"cannot make a worktree: {e}")
             Path(write).mkdir(parents=True, exist_ok=True)
             if fwd(write) not in meta["write_dirs"]:
                 meta["write_dirs"].append(fwd(write))     # recorded before launch: a failed round may still have written
@@ -944,6 +962,7 @@ def work(a):
         write_meta(meta_path, meta)
     finally:
         (run_dir / "host.pid").unlink(missing_ok=True)
+        (run_dir / "writing.json").unlink(missing_ok=True)
         if not keep_lock:
             try:
                 lock.unlink()

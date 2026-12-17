@@ -5,10 +5,12 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -982,6 +984,9 @@ class AskTests(unittest.TestCase):
         self.assertEqual(settings.get("model"), "local-model")
 
     def make_repo(self):
+        isolate = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        isolate.start()
+        self.addCleanup(isolate.stop)
         for args in (("init", "-q", "-b", "main"), ("add", "-A"),
                      ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "base")):
             if args[0] == "add":
@@ -1049,6 +1054,45 @@ class AskTests(unittest.TestCase):
             code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", str(self.project)])
         self.assert_answer(code, second)
         self.assertEqual(Path(busy.call_args.kwargs["exclude"]).resolve(), Path(first["run_dir"]).resolve())
+
+    def test_a_follow_up_in_a_worktree_whose_git_file_was_rewritten_is_refused(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        wt = Path(first["worktree"]["path"])
+        evil = wt / "evil"
+        shutil.copytree(self.project / ".git", evil, ignore=shutil.ignore_patterns("worktrees"))
+        (wt / ".git").write_text(f"gitdir: {evil}\n", encoding="utf-8")
+        for flag in ("worktree", str(wt)):
+            with self.subTest(write=flag):
+                code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", flag])
+                self.assert_refused(code, second, "tampered")
+
+    def test_two_rounds_choosing_the_same_folder_at_once_see_each_other(self):
+        # The other round has chosen the folder and written its claim, but has no run record yet.
+        day = datetime.now().strftime("%Y%m%d")
+        rival = self.home / "runs" / day / "rival"
+        rival.mkdir(parents=True)
+        (rival / "host.pid").write_text(str(os.getpid()), encoding="utf-8")
+        (rival / "writing.json").write_text(json.dumps({"write": str(self.project)}), encoding="utf-8")
+        code, result = self.invoke("codex", extra=["--write", str(self.project)])
+        self.assert_refused(code, result, "another council round is writing")
+
+    def test_a_round_leaves_no_claim_behind(self):
+        code, result = self.invoke("codex", extra=["--write", str(self.project)])
+        self.assert_answer(code, result)
+        self.assertFalse((Path(result["run_dir"]) / "writing.json").exists())
+        code, again = self.invoke("codex", extra=["--run-dir", str(self.home / "runs" / "x"),
+                                                  "--write", str(self.home / "runs")])
+        self.assertEqual(code, 2)                      # refused (overlap): the claim is cleaned up too
+        self.assertFalse((self.home / "runs" / "x" / "writing.json").exists())
+
+    def test_a_refused_worktree_round_leaves_no_worktree_behind(self):
+        self.make_repo()
+        code, result = self.invoke("codex", extra=["--write", "worktree", "--run-dir", str(self.home / "worktrees")])
+        self.assert_refused(code, result, "overlap")
+        listing = subprocess.run(["git", "worktree", "list"], cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(len(listing.stdout.splitlines()), 1)
+        self.assertEqual(list((self.home / "worktrees").glob("*")), [])
 
 
 if __name__ == "__main__":

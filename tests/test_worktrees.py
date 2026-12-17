@@ -300,3 +300,18 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual([s["path"] for s in wt["skipped"]], ["outside"])
         self.assertIn("outside the project", wt["skipped"][0]["reason"])
         self.assertEqual(sorted(wt["copied"]), ["a.txt", "added.txt", "link", "renamed.txt", "sub/deep.txt"])
+
+    def test_plan_touches_nothing_and_create_uses_the_plan(self):
+        planned = worktrees.plan(self.repo, agent="x", label="y")
+        self.assertFalse(Path(planned["path"]).exists())
+        self.assertEqual(len(git(self.repo, "worktree", "list").splitlines()), 1)
+        wt = worktrees.create(self.repo, agent="x", label="y", planned=planned)
+        self.assertEqual((wt["path"], wt["branch"]), (planned["path"], planned["branch"]))
+        self.assertIsNone(worktrees.tampered(wt))
+
+    def test_busy_writers_reads_a_claim_that_has_no_run_record_yet(self):
+        run = self.home / "runs" / datetime.now().strftime("%Y%m%d") / "r9"
+        run.mkdir(parents=True)
+        (run / "host.pid").write_text(str(os.getpid()), encoding="utf-8")
+        (run / "writing.json").write_text(json.dumps({"write": str(self.repo)}), encoding="utf-8")
+        self.assertEqual(worktrees.busy_writers(self.repo), [str(run)])

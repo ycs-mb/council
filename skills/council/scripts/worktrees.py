@@ -36,13 +36,26 @@ def root_of(repo: Path) -> Path:
     return top
 
 
-def create(repo, *, agent: str, label: str, with_uncommitted: bool = False) -> dict:
+def plan(repo, *, agent: str, label: str) -> dict:
+    """Where and on what branch a worktree would be made. Touches nothing, so a caller can run its
+    refusals on the real path first."""
     repo = root_of(Path(repo))
     tag = secrets.token_hex(2)
     path = (council_home().resolve() / "worktrees" /
             f"{repo.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{_slug(agent)}-{tag}")
-    branch = f"council/{_slug(agent)}/{_slug(label)}-{tag}"
-    base = _git(repo, "rev-parse", "HEAD").strip()
+    return {"path": str(path), "branch": f"council/{_slug(agent)}/{_slug(label)}-{tag}",
+            "base": _git(repo, "rev-parse", "HEAD").strip(), "repo": str(repo)}
+
+
+def tampered(wt: dict) -> str | None:
+    """Why git must not be run inside this council worktree (a dict from create), or None."""
+    path = Path(wt["path"])
+    return _problem(path, _admin_for(_common_dir(Path(wt["repo"])), path))
+
+
+def create(repo, *, agent: str, label: str, with_uncommitted: bool = False, planned: dict | None = None) -> dict:
+    planned = planned or plan(repo, agent=agent, label=label)
+    repo, path, branch, base = Path(planned["repo"]), Path(planned["path"]), planned["branch"], planned["base"]
     path.parent.mkdir(parents=True, exist_ok=True)
     _git(repo, "worktree", "add", "-q", "-b", branch, str(path), base)
     admin = _admin_for(_common_dir(repo), path)
@@ -257,17 +270,22 @@ def busy_writers(folder, exclude=None) -> list[str]:
     days = [(datetime.now() - timedelta(days=d)).strftime("%Y%m%d") for d in (0, 1)]
     busy = []
     for day in days:
-        for meta_path in sorted((council_home() / "runs" / day).glob("*/meta.json")):
-            run = meta_path.parent
+        for run in sorted((council_home() / "runs" / day).glob("*")):
+            # ask.py writes host.pid for the life of a round (round.lock only holds "starting"), and
+            # writing.json with the folder it is about to write as soon as it has chosen it.
             if skip and run.resolve() == skip:
                 continue
-            # ask.py writes host.pid for the life of a round (round.lock only holds "starting").
             try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 pid = int((run / "host.pid").read_text().strip())
-                dirs = [Path(d).resolve() for d in meta.get("write_dirs", [])]
-            except (OSError, ValueError, TypeError, AttributeError):
+            except (OSError, ValueError):
                 continue
+            dirs = []
+            for name, key in (("meta.json", "write_dirs"), ("writing.json", "write")):
+                try:
+                    found = json.loads((run / name).read_text(encoding="utf-8")).get(key, [])
+                    dirs += [Path(d).resolve() for d in ([found] if isinstance(found, str) else found)]
+                except (OSError, ValueError, TypeError, AttributeError):
+                    continue
             if any(d == target or target in d.parents or d in target.parents for d in dirs) and _alive(pid):
                 busy.append(str(run))
     return busy
