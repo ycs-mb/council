@@ -48,5 +48,75 @@ class FamilyTests(unittest.TestCase):
         self.assertEqual(roster.family_of("multi", None), "unknown")
 
 
+CONFIG = {"agents": {
+    "opus": {"seat": "claude", "model": "opus", "effort": "high", "roles": ["consult", "build"],
+             "cost": "premium", "good_for": ["architecture"]},
+    "haiku": {"seat": "claude", "model": "haiku", "roles": ["build"], "cost": "low"},
+    "broken": {"seat": "nope"},
+    "also-broken": "not a dict",
+}}
+
+
+class ResolveTests(unittest.TestCase):
+    def test_agent_name_expands_to_seat_model_effort_and_family(self):
+        got = roster.resolve("opus", CONFIG)
+        self.assertEqual(got, {"agent": "opus", "seat": "claude", "model": "opus", "effort": "high",
+                               "family": "claude", "roles": ["consult", "build"], "cost": "premium",
+                               "good_for": ["architecture"], "max_credits": None})
+
+    def test_seat_name_still_resolves(self):
+        got = roster.resolve("codex", CONFIG)
+        self.assertEqual((got["agent"], got["seat"], got["model"], got["family"]),
+                         (None, "codex", None, "codex"))
+        self.assertEqual(got["roles"], ["consult", "build"])
+
+    def test_names_are_case_insensitive(self):
+        self.assertEqual(roster.resolve("OPUS", CONFIG)["agent"], "opus")
+
+    def test_invalid_entries_are_ignored(self):
+        self.assertEqual(sorted(roster.agents(CONFIG)), ["haiku", "opus"])
+        with self.assertRaises(KeyError):
+            roster.resolve("broken", CONFIG)
+
+    def test_unknown_name_raises_keyerror(self):
+        with self.assertRaises(KeyError):
+            roster.resolve("nobody", CONFIG)
+
+    def test_missing_or_bad_roster_is_empty(self):
+        for config in ({}, {"agents": []}, {"agents": None}):
+            self.assertEqual(roster.agents(config), {})
+
+    def test_names_lists_seats_then_agents(self):
+        self.assertEqual(roster.names(CONFIG), ["claude", "codex", "gemini", "haiku", "opus"])
+
+
+class ValidateTests(unittest.TestCase):
+    def test_add_and_remove_agent(self):
+        config = {}
+        roster.add_agent(config, "oc-x", {"seat": "codex", "model": "gpt-6-luna", "roles": ["build"]})
+        self.assertEqual(config["agents"]["oc-x"]["seat"], "codex")
+        roster.remove_agent(config, "oc-x")
+        self.assertEqual(config["agents"], {})
+
+    def test_bad_agents_are_refused(self):
+        bad = [
+            ("Bad Name", {"seat": "codex"}),          # spaces / capitals
+            ("codex", {"seat": "codex"}),             # shadows a seat
+            ("x", {"seat": "nope"}),                  # unknown seat
+            ("x", {"seat": "codex", "roles": ["fly"]}),
+            ("x", {"seat": "codex", "cost": "cheap"}),
+            ("x", {"seat": "codex", "effort": "ultra"}),
+            ("x", {"seat": "codex", "max_credits": 0}),
+            ("x", {"seat": "codex", "good_for": "tests"}),
+        ]
+        for name, entry in bad:
+            with self.subTest(name=name, entry=entry), self.assertRaises(ValueError):
+                roster.validate_agent(name, entry)
+
+    def test_remove_unknown_agent_is_an_error(self):
+        with self.assertRaises(ValueError):
+            roster.remove_agent({}, "ghost")
+
+
 if __name__ == "__main__":
     unittest.main()
