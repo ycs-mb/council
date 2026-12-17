@@ -5,10 +5,12 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1028,6 +1030,189 @@ class AskTests(unittest.TestCase):
         with patch.dict(sys.modules, {"tomllib": None}):
             settings = ask.codex_user_config()
         self.assertEqual(settings.get("model"), "local-model")
+
+    def make_repo(self):
+        isolate = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        isolate.start()
+        self.addCleanup(isolate.stop)
+        for args in (("init", "-q", "-b", "main"), ("add", "-A"),
+                     ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "base")):
+            if args[0] == "add":
+                (self.project / "a.txt").write_text("1\n")
+            subprocess.run(["git", *args], cwd=self.project, check=True, capture_output=True)
+
+    def test_write_worktree_creates_and_uses_a_council_worktree(self):
+        self.make_repo()
+        code, result = self.invoke("codex", extra=["--write", "worktree", "--label", "csv"])
+        self.assert_answer(code, result)
+        wt = result["worktree"]
+        self.assertTrue(Path(wt["path"]).is_relative_to(self.home / "worktrees"))
+        self.assertTrue(wt["branch"].startswith("council/codex/csv-"))
+        self.assertEqual(result["write_dir"], Path(wt["path"]).as_posix())
+        self.assertEqual(Path(self.invocation_record()["cwd"]).resolve(), Path(wt["path"]).resolve())
+        self.assertEqual(self.meta(result)["write_dirs"], [Path(wt["path"]).as_posix()])
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(status.stdout, "")        # the project tree itself is untouched
+
+    def test_with_uncommitted_copies_the_projects_unsaved_files(self):
+        self.make_repo()
+        (self.project / "a.txt").write_text("2\n")
+        code, result = self.invoke("codex", extra=["--write", "worktree", "--with-uncommitted"])
+        self.assert_answer(code, result)
+        self.assertEqual((Path(result["worktree"]["path"]) / "a.txt").read_text(), "2\n")
+
+    def test_with_uncommitted_needs_a_worktree(self):
+        code, result = self.invoke("codex", extra=["--write", "auto", "--with-uncommitted"])
+        self.assert_refused(code, result, "--with-uncommitted")
+
+    def test_follow_up_reuses_the_same_worktree(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", "worktree"])
+        self.assert_answer(code, second)
+        self.assertEqual(first["worktree"]["path"], second["worktree"]["path"])
+
+    def test_follow_up_refuses_a_worktree_that_was_removed(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        subprocess.run(["git", "worktree", "remove", first["worktree"]["path"]], cwd=self.project,
+                       check=True, capture_output=True)
+        code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", "worktree"])
+        self.assert_refused(code, second, "was removed")
+
+    def test_worktree_outside_a_repository_root_is_refused(self):
+        code, result = self.invoke("codex", extra=["--write", "worktree"])
+        self.assert_refused(code, result, "cannot make a worktree")
+
+    def test_gemini_worktree_is_refused_until_verified(self):
+        self.make_repo()
+        code, result = self.invoke("gemini", extra=["--write", "worktree"])
+        self.assert_refused(code, result, "use --write auto")
+        self.assertFalse((self.home / "worktrees").exists())
+
+    def test_writing_into_a_tree_another_round_is_writing_is_refused(self):
+        self.make_repo()
+        with patch.object(ask.worktrees, "busy_writers", return_value=["/some/run"]):
+            code, result = self.invoke("codex", extra=["--write", str(self.project)])
+        self.assert_refused(code, result, "another council round is writing")
+
+    def test_a_follow_up_is_not_its_own_rival(self):
+        _, first = self.invoke("codex", extra=["--write", str(self.project)])
+        with patch.object(ask.worktrees, "busy_writers", return_value=[]) as busy:
+            code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", str(self.project)])
+        self.assert_answer(code, second)
+        self.assertEqual(Path(busy.call_args.kwargs["exclude"]).resolve(), Path(first["run_dir"]).resolve())
+
+    def test_a_follow_up_in_a_worktree_whose_git_file_was_rewritten_is_refused(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        wt = Path(first["worktree"]["path"])
+        evil = wt / "evil"
+        shutil.copytree(self.project / ".git", evil, ignore=shutil.ignore_patterns("worktrees"))
+        (wt / ".git").write_text(f"gitdir: {evil}\n", encoding="utf-8")
+        for flag in ("worktree", str(wt)):
+            with self.subTest(write=flag):
+                code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", flag])
+                self.assert_refused(code, second, "tampered")
+
+    def test_two_rounds_choosing_the_same_folder_at_once_see_each_other(self):
+        # The other round has chosen the folder and written its claim, but has no run record yet.
+        day = datetime.now().strftime("%Y%m%d")
+        rival = self.home / "runs" / day / "rival"
+        rival.mkdir(parents=True)
+        (rival / "host.pid").write_text(str(os.getpid()), encoding="utf-8")
+        (rival / "writing.json").write_text(json.dumps({"write": str(self.project)}), encoding="utf-8")
+        code, result = self.invoke("codex", extra=["--write", str(self.project)])
+        self.assert_refused(code, result, "another council round is writing")
+
+    def test_a_round_leaves_no_claim_behind(self):
+        code, result = self.invoke("codex", extra=["--write", str(self.project)])
+        self.assert_answer(code, result)
+        self.assertFalse((Path(result["run_dir"]) / "writing.json").exists())
+        code, again = self.invoke("codex", extra=["--run-dir", str(self.home / "runs" / "x"),
+                                                  "--write", str(self.home / "runs")])
+        self.assertEqual(code, 2)                      # refused (overlap): the claim is cleaned up too
+        self.assertFalse((self.home / "runs" / "x" / "writing.json").exists())
+
+    def test_a_refused_worktree_round_leaves_no_worktree_behind(self):
+        self.make_repo()
+        code, result = self.invoke("codex", extra=["--write", "worktree", "--run-dir", str(self.home / "worktrees")])
+        self.assert_refused(code, result, "overlap")
+        listing = subprocess.run(["git", "worktree", "list"], cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(len(listing.stdout.splitlines()), 1)
+        self.assertEqual(list((self.home / "worktrees").glob("*")), [])
+
+    def commit_all(self, message="more"):
+        subprocess.run(["git", "add", "-A"], cwd=self.project, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                        "commit", "-qm", message], cwd=self.project, check=True, capture_output=True)
+
+    def worktree_count(self):
+        listing = subprocess.run(["git", "worktree", "list"], cwd=self.project, capture_output=True, text=True)
+        return len(listing.stdout.splitlines())
+
+    def test_a_codex_worktree_round_still_refuses_the_projects_own_codex_config(self):
+        self.make_repo()
+        config = self.project / ".codex" / "config.toml"
+        config.parent.mkdir()
+        config.write_text('model = "test-model"\n', encoding="utf-8")
+        self.commit_all()
+        code, result = self.invoke("codex", extra=("--locked", "--write", "worktree"))
+        self.assert_refused(code, result, f"{self.project.as_posix()} has its own Codex config")
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertFalse((self.home / "worktrees").exists() and list((self.home / "worktrees").glob("*")))
+
+    def test_a_codex_worktree_round_looks_up_mcp_servers_from_the_project(self):
+        self.make_repo()
+        servers = json.dumps([{"name": "from-project", "enabled": True}])
+        with patch.dict(os.environ, {"FAKE_MCP": servers}):
+            code, result = self.invoke("codex", extra=("--write", "worktree"))
+        self.assert_answer(code, result)
+        probe = json.loads(self.mcp_invocation.read_text(encoding="utf-8"))
+        self.assertEqual(Path(probe["cwd"]).resolve(), self.project.resolve())
+        self.assertIn("mcp_servers.from-project.enabled=false", " ".join(self.invocation_record()["argv"]))
+
+    def test_a_round_that_fails_after_the_worktree_was_made_removes_the_pristine_worktree(self):
+        self.make_repo()
+        with patch.object(ask, "join_room", side_effect=ask.Fail("room unavailable")):
+            code, result = self.invoke("codex", extra=("--write", "worktree"))
+        self.assertEqual((code, result["ok"]), (2, False))
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertNotIn("council/", subprocess.run(["git", "branch"], cwd=self.project,
+                                                    capture_output=True, text=True).stdout)
+
+    def test_a_failed_follow_up_does_not_leave_a_dangling_worktree_in_the_record(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=("--write", "auto"))
+        with patch.object(ask, "join_room", side_effect=ask.Fail("room unavailable")):
+            code, result = self.invoke(extra=("--run-dir", first["run_dir"], "--write", "worktree"))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertNotIn("worktree", self.meta(first))
+
+    def test_a_failed_round_keeps_a_worktree_with_copied_files_and_says_where(self):
+        self.make_repo()
+        (self.project / "a.txt").write_text("changed\n")
+        with patch.object(ask, "join_room", side_effect=ask.Fail("room unavailable")):
+            code, result = self.invoke("codex", extra=("--write", "worktree", "--with-uncommitted"))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.worktree_count(), 2)
+        kept = next((self.home / "worktrees").glob("*"))
+        self.assertIn(kept.as_posix(), result["error"])
+
+    def test_a_guest_refused_at_launch_in_a_follow_up_takes_its_new_worktree_with_it(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=("--write", "auto"))
+
+        def refuse(*_):
+            raise ask.Fail("refused at launch")
+
+        with patch.dict(ask.ROUND, {"codex": refuse}):
+            code, result = self.invoke(extra=("--run-dir", first["run_dir"], "--write", "worktree"))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertNotIn("worktree", self.meta(first))
+        self.assertEqual(len(self.meta(first)["rounds"]), 1)
 
 
 if __name__ == "__main__":

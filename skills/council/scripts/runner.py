@@ -24,6 +24,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import roster  # noqa: E402
 import usage  # noqa: E402
+import worktrees  # noqa: E402
 
 PROVIDERS = tuple(roster.SEATS)
 GUEST_PREFERENCE = ("gemini", "codex", "claude")
@@ -937,6 +938,12 @@ def seats_report(host: str | None) -> dict:
 def save_setup(args) -> dict:
     guest = args.default_guest
     config = load_config(for_update=True)
+    if args.delegate_workspace:
+        config["delegate_workspace"] = args.delegate_workspace
+        if not (guest or args.seats or args.build_connectors or args.windows_claude_login is not None):
+            config.setdefault("version", 1)      # a workspace choice alone keeps the existing lineup
+            save_config(config)
+            return config
     if args.windows_claude_login is not None:
         if args.windows_claude_login == "auto":
             config.pop("windows_claude_login", None)
@@ -990,7 +997,8 @@ def save_agent(args) -> dict:
         raise RunError("setup: --add-agent and --remove-agent cannot be used together. Run them one at a time.")
     mixed = [flag for flag, value in (("--default-guest", args.default_guest), ("--seats", args.seats),
                                       ("--build-connectors", args.build_connectors),
-                                      ("--windows-claude-login", args.windows_claude_login)) if value is not None]
+                                      ("--windows-claude-login", args.windows_claude_login),
+                                      ("--delegate-workspace", args.delegate_workspace)) if value is not None]
     if mixed:
         raise RunError(f"setup: {', '.join(mixed)} cannot be combined with --add-agent or --remove-agent, "
                        "which change only the roster. Run them as separate setup calls.")
@@ -1051,7 +1059,7 @@ def agents_report() -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup", "agents"))
+    parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup", "agents", "worktrees"))
     parser.add_argument("--host", choices=PROVIDERS,
                         help="Actual host of the user conversation; do not infer from installed binaries.")
     parser.add_argument("--builder", type=str.lower, help="Builder: a seat or an agent name.")
@@ -1060,6 +1068,12 @@ def main(argv=None) -> int:
     parser.add_argument("--default-guest", choices=PROVIDERS, help="setup: the outside agent to use by default.")
     parser.add_argument("--windows-claude-login", choices=("auto", "on", "off"),
                         help="setup: native Claude Code can use an existing Windows login when signed out (auto by default).")
+    parser.add_argument("--delegate-workspace", choices=("worktree", "same", "ask"),
+                        help="setup: where a delegated build works by default: its own git worktree, the same tree, or ask each time.")
+    parser.add_argument("--prune", action="store_true",
+                        help="worktrees: report merged, clean council worktrees that could be removed.")
+    parser.add_argument("--yes", action="store_true",
+                        help="worktrees --prune: actually remove them, after the user has confirmed the list.")
     parser.add_argument("--build-connectors", choices=("on", "off"),
                         help="setup: whether a guest that builds gets the user's MCP servers and connectors.")
     parser.add_argument("--seats", help="setup: comma-separated providers that take part (default: installed).")
@@ -1096,6 +1110,17 @@ def main(argv=None) -> int:
             raise RunError("Timeout must be positive.")
         if args.windows_claude_login is not None and args.mode != "setup":
             raise RunError("Use setup to save the Windows Claude login preference.")
+        if args.delegate_workspace and args.mode != "setup":
+            raise RunError("Use setup to save the delegated-build workspace preference.")
+        if (args.prune or args.yes) and args.mode != "worktrees":
+            raise RunError("--prune and --yes belong to the worktrees command.")
+        if args.yes and not args.prune:
+            raise RunError("--yes only goes with --prune: it confirms removing the worktrees that --prune lists.")
+        if args.mode == "worktrees":
+            repo = Path(args.repo).resolve()
+            out = worktrees.prune(repo, yes=args.yes) if args.prune else {"worktrees": worktrees.listing(repo)}
+            print(json.dumps(out, indent=2))
+            return 0
         if args.mode == "seats":
             print(json.dumps(seats_report(args.host), indent=2))
             return 0
@@ -1120,7 +1145,7 @@ def main(argv=None) -> int:
                                            args.inspector, load_config()), indent=2))
             return 0
         return run(args)
-    except (RunError, OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (RunError, worktrees.WorktreeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"claudex-loop: {exc}", file=sys.stderr)
         return 1
 
