@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import subprocess
 import sys
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -29,14 +30,16 @@ class WorktreeTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         base = Path(self.temp.name).resolve()
         self.repo, self.home = base / "proj", base / "home"
+        # Nothing from the developer's own git setup reaches these repositories.
+        p = patch.dict(os.environ, {"COUNCIL_HOME": str(self.home), "GIT_CONFIG_GLOBAL": os.devnull,
+                                    "GIT_CONFIG_NOSYSTEM": "1"})
+        p.start()
+        self.addCleanup(p.stop)
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
         (self.repo / "a.txt").write_text("1\n")
         git(self.repo, "add", "-A")
         git(self.repo, *IDENT, "commit", "-qm", "base")
-        p = patch.dict(os.environ, {"COUNCIL_HOME": str(self.home)})
-        p.start()
-        self.addCleanup(p.stop)
 
     def test_create_outside_project_on_council_branch(self):
         wt = worktrees.create(self.repo, agent="codex-fast", label="csv writer")
@@ -134,3 +137,132 @@ class WorktreeTests(unittest.TestCase):
         self.make_run("r1", wt["path"], os.getpid())
         self.assertEqual(worktrees.prune(self.repo, yes=True)["removed"], [])
         self.assertTrue(Path(wt["path"]).is_dir())
+
+    # --- hardening: a guest can rewrite anything inside its worktree, including .git ---
+
+    def commit_in(self, path, name="c.txt"):
+        (Path(path) / name).write_text("c\n")
+        git(path, "add", "-A")
+        git(path, *IDENT, "commit", "-qm", name)
+
+    def tamper(self, wt, sentinel):
+        """Point <wt>/.git at a repository of the guest's own whose config runs a command."""
+        evil = Path(wt["path"]) / "evil"
+        shutil.copytree(self.repo / ".git", evil, ignore=shutil.ignore_patterns("worktrees"))
+        with open(evil / "config", "a", encoding="utf-8") as f:
+            f.write(f"[core]\n\tfsmonitor = touch {sentinel}\n")
+        (Path(wt["path"]) / ".git").write_text(f"gitdir: {evil}\n", encoding="utf-8")
+
+    def test_a_rewritten_git_file_is_tampered_and_nothing_it_names_runs(self):
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        sentinel = Path(self.temp.name) / "pwned"
+        self.tamper(wt, sentinel)
+        listed = worktrees.listing(self.repo)
+        self.assertEqual([(w["path"], w["tampered"]) for w in listed], [(wt["path"], True)])
+        plan = worktrees.prune(self.repo, yes=False)
+        done = worktrees.prune(self.repo, yes=True)
+        self.assertFalse(sentinel.exists(), "the guest's fsmonitor command ran")
+        self.assertEqual((plan["would_remove"], done["removed"]), ([], []))
+        self.assertTrue(Path(wt["path"]).is_dir())
+        self.assertEqual([s["path"] for s in done["skipped"]], [wt["path"]])
+        self.assertIn("tampered", done["skipped"][0]["reason"])
+
+    def test_a_symlinked_or_replaced_git_file_is_tampered(self):
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        dotgit = Path(wt["path"]) / ".git"
+        real = dotgit.read_text(encoding="utf-8")
+        dotgit.unlink()
+        other = Path(self.temp.name) / "other-git-file"
+        other.write_text(real, encoding="utf-8")
+        dotgit.symlink_to(other)
+        self.assertTrue(worktrees.listing(self.repo)[0]["tampered"])
+        dotgit.unlink()
+        dotgit.mkdir()                                    # a folder where the file should be
+        self.assertTrue(worktrees.listing(self.repo)[0]["tampered"])
+        dotgit.rmdir()
+        dotgit.write_text(real, encoding="utf-8")          # put it back exactly
+        self.assertFalse(worktrees.listing(self.repo)[0]["tampered"])
+
+    def test_untracked_files_count_even_when_the_user_hides_them(self):
+        git(self.repo, "config", "status.showUntrackedFiles", "no")
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        (Path(wt["path"]) / "draft.txt").write_text("unsaved\n")
+        self.assertTrue(worktrees.listing(self.repo)[0]["dirty"])
+        self.assertEqual(worktrees.prune(self.repo, yes=True)["removed"], [])
+        self.assertTrue((Path(wt["path"]) / "draft.txt").is_file())
+
+    def test_a_worktree_holding_only_ignored_files_is_kept(self):
+        (self.repo / ".gitignore").write_text("*.log\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, *IDENT, "commit", "-qm", "ignore")
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        (Path(wt["path"]) / "build.log").write_text("output\n")
+        self.assertTrue(worktrees.listing(self.repo)[0]["dirty"])
+        self.assertEqual(worktrees.prune(self.repo, yes=True)["removed"], [])
+        self.assertTrue((Path(wt["path"]) / "build.log").is_file())
+
+    def test_prune_only_touches_worktrees_council_made(self):
+        hand = self.home / "worktrees" / "hand-made"
+        git(self.repo, "worktree", "add", "-q", "-b", "user/mine", str(hand))
+        look_alike = self.home / "worktrees" / "look-alike"
+        git(self.repo, "worktree", "add", "-q", "-b", "council/x/fake-0000", str(look_alike))
+        mine = worktrees.create(self.repo, agent="x", label="y")
+        done = worktrees.prune(self.repo, yes=True)
+        self.assertEqual(done["removed"], [mine["path"]])
+        self.assertTrue(hand.is_dir() and look_alike.is_dir())
+        branches = git(self.repo, "branch")
+        self.assertIn("user/mine", branches)
+        self.assertIn("council/x/fake-0000", branches)      # right name, but council did not make it
+        self.assertNotIn(mine["branch"], branches)
+
+    def test_run_from_a_users_own_worktree_still_prunes_the_main_one_and_keeps_itself(self):
+        mine = Path(self.temp.name) / "feature"
+        git(self.repo, "worktree", "add", "-q", "-b", "feature", str(mine))
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        self.assertEqual([w["path"] for w in worktrees.listing(mine)], [wt["path"]])
+        done = worktrees.prune(mine, yes=True)
+        self.assertEqual(done["removed"], [wt["path"]])
+        self.assertTrue(mine.is_dir())
+        self.assertIn("feature", git(self.repo, "branch"))
+
+    def test_a_council_worktree_cannot_be_the_repository_to_prune_from(self):
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        for call in (worktrees.listing, lambda r: worktrees.prune(r, yes=True)):
+            with self.assertRaises(worktrees.WorktreeError):
+                call(wt["path"])
+        self.assertTrue(Path(wt["path"]).is_dir())
+
+    def test_prune_leaves_the_worktree_it_is_run_from(self):
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        before = os.getcwd()
+        os.chdir(wt["path"])
+        self.addCleanup(os.chdir, before)
+        done = worktrees.prune(self.repo, yes=True)
+        self.assertEqual(done["removed"], [])
+        self.assertIn("current", done["skipped"][0]["reason"])
+
+    def test_locked_worktrees_are_reported_not_removed(self):
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        git(self.repo, "worktree", "lock", "--reason", "in use", wt["path"])
+        self.assertTrue(worktrees.listing(self.repo)[0]["locked"])
+        done = worktrees.prune(self.repo, yes=True)
+        self.assertEqual((done["removed"], done["failed"]), ([], []))
+        self.assertIn("locked", done["skipped"][0]["reason"])
+        self.assertTrue(Path(wt["path"]).is_dir())
+
+    def test_one_failed_removal_does_not_lose_the_rest_of_the_report(self):
+        first = worktrees.create(self.repo, agent="x", label="a")
+        second = worktrees.create(self.repo, agent="x", label="b")
+        real = worktrees._git
+
+        def flaky(repo, *args):
+            if args[:2] == ("worktree", "remove") and args[2] == first["path"]:
+                raise worktrees.WorktreeError("simulated failure")
+            return real(repo, *args)
+
+        with patch.object(worktrees, "_git", side_effect=flaky):
+            done = worktrees.prune(self.repo, yes=True)
+        self.assertEqual(done["removed"], [second["path"]])
+        self.assertEqual([f["path"] for f in done["failed"]], [first["path"]])
+        self.assertIn("simulated failure", done["failed"][0]["error"])
+        self.assertTrue(Path(first["path"]).is_dir())

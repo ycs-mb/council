@@ -1183,6 +1183,9 @@ class AgentSetupTests(unittest.TestCase):
         self.assertFalse((Path(self.temp.name) / "config.json").exists())
 
     def make_repo_with_worktree(self):
+        isolate = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        isolate.start()
+        self.addCleanup(isolate.stop)
         repo = Path(self.temp.name).resolve() / "proj"
         repo.mkdir()
         ident = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
@@ -1198,7 +1201,8 @@ class AgentSetupTests(unittest.TestCase):
         self.assertEqual([w["path"] for w in json.loads(out)["worktrees"]], [wt["path"]])
         code, out = self.main("worktrees", "--repo", str(repo), "--prune")
         self.assertEqual(code, 0, self.stderr)
-        self.assertEqual(json.loads(out), {"would_remove": [wt["path"]], "removed": []})
+        report = json.loads(out)
+        self.assertEqual((report["would_remove"], report["removed"], report["failed"]), ([wt["path"]], [], []))
         self.assertTrue(Path(wt["path"]).is_dir())
         code, out = self.main("worktrees", "--repo", str(repo), "--prune", "--yes")
         self.assertEqual(json.loads(out)["removed"], [wt["path"]])

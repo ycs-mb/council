@@ -45,6 +45,10 @@ def create(repo, *, agent: str, label: str, with_uncommitted: bool = False) -> d
     base = _git(repo, "rev-parse", "HEAD").strip()
     path.parent.mkdir(parents=True, exist_ok=True)
     _git(repo, "worktree", "add", "-q", "-b", branch, str(path), base)
+    admin = _admin_for(_common_dir(repo), path)
+    if admin is None:
+        raise WorktreeError(f"git made {path} but its administrative folder cannot be found")
+    (admin / MARKER).write_text(json.dumps({"path": str(path), "branch": branch}), encoding="utf-8")
     copied = []
     if with_uncommitted:
         # Modified, added and untracked files as they are on disk now; deletions are not replayed.
@@ -59,43 +63,159 @@ def create(repo, *, agent: str, label: str, with_uncommitted: bool = False) -> d
     return {"path": str(path), "branch": branch, "base": base, "repo": str(repo), "copied": copied}
 
 
+MARKER = "council-worktree"     # written inside the admin folder, which a guest cannot reach
+
+
+def _common_dir(repo: Path) -> Path:
+    common = Path(_git(repo, "rev-parse", "--git-common-dir").strip())
+    return (common if common.is_absolute() else Path(repo) / common).resolve()
+
+
+def _council_worktrees() -> Path:
+    return (council_home() / "worktrees").resolve()
+
+
+def project_root(repo) -> Path:
+    """The main worktree of the repository `repo` belongs to. A council worktree is refused: a guest
+    can rewrite its .git, and running git inside it would run whatever that points to."""
+    repo = Path(repo).resolve()
+    if repo.is_relative_to(_council_worktrees()):
+        raise WorktreeError(f"{repo} is a council worktree; run this from the project, not from inside one")
+    first = _git(repo, "worktree", "list", "--porcelain").splitlines()[0]
+    return Path(first.removeprefix("worktree ")).resolve()
+
+
+def _admin_for(common: Path, path: Path) -> Path | None:
+    """The folder under <repo>/.git/worktrees that belongs to this worktree, found from its own
+    gitdir file (which points back at <worktree>/.git)."""
+    want = Path(os.path.realpath(path))
+    for gitdir_file in sorted((common / "worktrees").glob("*/gitdir")):
+        try:
+            target = Path(gitdir_file.read_text(encoding="utf-8").strip())
+        except OSError:
+            continue
+        if target.name == ".git" and Path(os.path.realpath(target.parent)) == want:
+            return gitdir_file.parent
+    return None
+
+
+def _problem(path: Path, admin: Path | None) -> str | None:
+    """None when <path>/.git is exactly the file git wrote: `gitdir: <admin>`. Anything else is a
+    guest rewriting where git looks, so no git command may run inside this worktree."""
+    if admin is None:
+        return "tampered: git has no administrative folder for it"
+    dotgit = path / ".git"
+    if dotgit.is_symlink() or not dotgit.is_file():
+        return "tampered: .git is not a plain file"
+    try:
+        lines = dotgit.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return "tampered: .git is unreadable"
+    if len(lines) != 1 or not lines[0].startswith("gitdir: ") or Path(lines[0][8:]).resolve() != admin.resolve():
+        return f"tampered: .git does not say 'gitdir: {admin}'"
+    return None
+
+
+def _dirty(repo: Path, path: Path, admin: Path) -> bool:
+    """Anything at all that is not the committed tree: modified, untracked (whatever the user's
+    status.showUntrackedFiles says) and ignored files. Run against the real admin folder, with the
+    settings a guest could otherwise influence switched off."""
+    out = _git(repo, f"--git-dir={admin}", f"--work-tree={path}",
+               "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+               "-c", f"core.attributesFile={os.devnull}",
+               "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all")
+    return bool(out.strip())
+
+
+def _is_council(admin: Path | None, path: Path, branch: str) -> bool:
+    if admin is None or not branch.startswith("council/"):
+        return False
+    try:
+        marker = json.loads((admin / MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(marker, dict) and marker.get("path") == str(path) and marker.get("branch") == branch
+
+
 def listing(repo) -> list[dict]:
-    repo = root_of(Path(repo))
+    repo = project_root(repo)
+    common = _common_dir(repo)
     current = _git(repo, "rev-parse", "HEAD").strip()
-    ours = (council_home() / "worktrees").resolve()
+    ours = _council_worktrees()
     found, entry = [], {}
     for line in _git(repo, "worktree", "list", "--porcelain").splitlines() + [""]:
-        if not line:
-            if entry.get("worktree") and Path(entry["worktree"]).resolve().is_relative_to(ours):
-                path = Path(entry["worktree"])
-                branch = entry.get("branch", "").removeprefix("refs/heads/")
-                merged = subprocess.run(["git", "merge-base", "--is-ancestor", entry.get("HEAD", ""), current],
-                                        cwd=repo, capture_output=True).returncode == 0
-                dirty = bool(_git(path, "status", "--porcelain").strip()) if path.is_dir() else False
-                found.append({"path": str(path), "branch": branch, "head": entry.get("HEAD"),
-                              "merged": merged, "dirty": dirty})
-            entry = {}
+        if line:
+            key, _, value = line.partition(" ")
+            entry[key] = value
             continue
-        key, _, value = line.partition(" ")
-        entry[key] = value
+        if entry.get("worktree") and Path(entry["worktree"]).resolve().is_relative_to(ours):
+            path = Path(entry["worktree"])
+            branch = entry.get("branch", "").removeprefix("refs/heads/")
+            admin = _admin_for(common, path)
+            problem = _problem(path, admin)
+            merged = subprocess.run(["git", "merge-base", "--is-ancestor", entry.get("HEAD", ""), current],
+                                    cwd=repo, capture_output=True).returncode == 0
+            dirty = None if problem or not path.is_dir() else _dirty(repo, path, admin)
+            found.append({"path": str(path), "branch": branch, "head": entry.get("HEAD"),
+                          "admin": str(admin) if admin else None, "council": _is_council(admin, path, branch),
+                          "merged": merged, "dirty": dirty, "tampered": bool(problem), "problem": problem,
+                          "locked": "locked" in entry, "prunable": "prunable" in entry})
+        entry = {}
     return found
 
 
+def _why_kept(w: dict, here: Path) -> str | None:
+    """Why prune must leave this worktree alone, or None when it may go. Cheap checks first."""
+    if not w["council"]:
+        return "not made by council"
+    if w["locked"]:
+        return "locked"
+    if w["prunable"]:
+        return "prunable: its folder is missing"
+    if w["problem"]:
+        return w["problem"]
+    if not w["merged"]:
+        return "unmerged commits"
+    if w["dirty"]:
+        return "uncommitted, untracked or ignored files"
+    if here.is_relative_to(Path(w["path"]).resolve()):
+        return "current: you are inside it"
+    if busy_writers(w["path"]):
+        return "a council round is writing in it"
+    return None
+
+
 def prune(repo, *, yes: bool) -> dict:
-    """Remove council worktrees whose commits are all in the current HEAD and that have no
-    uncommitted files. Without yes=True this only reports what it would remove."""
-    repo = root_of(Path(repo))
-    # A fresh worktree is clean and merged too, so one a round is still writing in is skipped.
-    targets = [w for w in listing(repo) if w["merged"] and not w["dirty"] and not busy_writers(w["path"])]
+    """Remove council worktrees whose commits are all in the current HEAD, with nothing in them at
+    all (not even ignored files), that nobody is writing in. Without yes=True this only reports.
+    Everything left alone is listed under `skipped` with the reason."""
+    repo = project_root(repo)
+    here = Path(os.getcwd()).resolve()
+    targets, skipped = [], []
+    for w in listing(repo):
+        reason = _why_kept(w, here)
+        (skipped.append({"path": w["path"], "reason": reason}) if reason else targets.append(w))
     if not yes:
-        return {"would_remove": [w["path"] for w in targets], "removed": []}
-    removed = []
+        return {"would_remove": [w["path"] for w in targets], "removed": [], "failed": [], "skipped": skipped}
+    removed, failed = [], []
     for w in targets:
-        _git(repo, "worktree", "remove", w["path"])       # git refuses a dirty tree; never --force
-        if w["branch"]:
-            _git(repo, "branch", "-d", w["branch"])       # git refuses an unmerged branch; never -D
+        path, admin = Path(w["path"]), Path(w["admin"])
+        try:
+            # Checked again just before removing: the verdict above is a moment old.
+            if _problem(path, admin) or _dirty(repo, path, admin):
+                skipped.append({"path": w["path"], "reason": "changed while pruning"})
+                continue
+            _git(repo, "worktree", "remove", w["path"])       # git refuses a dirty tree; never --force
+        except WorktreeError as e:
+            failed.append({"path": w["path"], "error": str(e)})
+            continue
         removed.append(w["path"])
-    return {"would_remove": [], "removed": removed}
+        if w["branch"]:
+            try:
+                _git(repo, "branch", "-d", w["branch"])       # git refuses an unmerged branch; never -D
+            except WorktreeError as e:
+                failed.append({"path": w["path"], "error": f"worktree removed, branch kept: {e}"})
+    return {"would_remove": [], "removed": removed, "failed": failed, "skipped": skipped}
 
 
 def _alive(pid: int) -> bool:
