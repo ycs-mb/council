@@ -1,5 +1,12 @@
 """Tests for the builder bake-off helpers. No model calls."""
 import importlib.util
+from contextlib import redirect_stdout
+import io
+import json
+import os
+import shlex
+import sys
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,19 +26,30 @@ def git(cwd, *args):
 class RankTests(unittest.TestCase):
     def test_passing_beats_failing_then_smaller_diff_then_faster(self):
         rows = [
-            {"agent": "a", "tests_passed": False, "diff_lines": 10, "seconds": 5, "tokens": 100},
-            {"agent": "b", "tests_passed": True, "diff_lines": 80, "seconds": 50, "tokens": 900},
-            {"agent": "c", "tests_passed": True, "diff_lines": 40, "seconds": 90, "tokens": 400},
+            {"ok": True, "agent": "a", "tests_passed": False, "diff_lines": 10, "seconds": 5, "tokens": 100},
+            {"ok": True, "agent": "b", "tests_passed": True, "diff_lines": 80, "seconds": 50, "tokens": 900},
+            {"ok": True, "agent": "c", "tests_passed": True, "diff_lines": 40, "seconds": 90, "tokens": 400},
         ]
         self.assertEqual([r["agent"] for r in bakeoff.rank(rows)], ["c", "b", "a"])
 
     def test_equal_diffs_fall_back_to_time_then_tokens_and_unknown_tokens_do_not_crash(self):
         rows = [
-            {"agent": "slow", "tests_passed": True, "diff_lines": 5, "seconds": 90, "tokens": None},
-            {"agent": "fast", "tests_passed": True, "diff_lines": 5, "seconds": 10, "tokens": None},
-            {"agent": "fast-lean", "tests_passed": True, "diff_lines": 5, "seconds": 10, "tokens": 0},
+            {"ok": True, "agent": "slow", "tests_passed": True, "diff_lines": 5, "seconds": 90, "tokens": None},
+            {"ok": True, "agent": "fast", "tests_passed": True, "diff_lines": 5, "seconds": 10, "tokens": None},
+            {"ok": True, "agent": "fast-lean", "tests_passed": True, "diff_lines": 5, "seconds": 10, "tokens": 0},
         ]
         self.assertEqual([r["agent"] for r in bakeoff.rank(rows)][-1], "slow")
+
+
+    def test_a_run_that_failed_or_changed_nothing_never_wins(self):
+        rows = [
+            {"ok": False, "agent": "crashed", "tests_passed": True, "diff_lines": 1, "seconds": 1, "tokens": 1},
+            {"ok": True, "agent": "idle", "tests_passed": True, "diff_lines": 0, "seconds": 1, "tokens": 1},
+            {"ok": True, "agent": "real", "tests_passed": True, "diff_lines": 30, "seconds": 99, "tokens": 9},
+        ]
+        ranked = bakeoff.rank(rows)
+        self.assertEqual(ranked[0]["agent"], "real")
+        self.assertEqual([bakeoff.won(r) for r in ranked], [True, False, False])
 
 
 class StagingTests(unittest.TestCase):
@@ -68,6 +86,90 @@ class StagingTests(unittest.TestCase):
         self.assertTrue(bakeoff.tests_pass("python3 -c 'import sys; sys.exit(0)'", self.base))
         self.assertFalse(bakeoff.tests_pass("python3 -c 'import sys; sys.exit(1)'", self.base))
         self.assertFalse(bakeoff.tests_pass("no-such-command-here", self.base))
+
+    def test_the_test_command_gets_no_secrets_and_a_throwaway_home(self):
+        out = self.base / "env.json"
+        script = f"import json, os; json.dump(dict(os.environ), open({str(out)!r}, 'w'))"
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-fictional", "GITHUB_TOKEN": "ghp_fictional"}):
+            self.assertTrue(bakeoff.tests_pass(f"{sys.executable} -c {shlex.quote(script)}", self.base,
+                                               home=self.base / "h"))
+        env = json.loads(out.read_text())
+        self.assertNotIn("OPENROUTER_API_KEY", env)
+        self.assertNotIn("GITHUB_TOKEN", env)
+        self.assertEqual(env["HOME"], str(self.base / "h"))
+
+    def test_git_in_the_copy_ignores_a_planted_fsmonitor(self):
+        work = self.base / "work"
+        bakeoff.staging_copy(self.repo, work)
+        marker = self.base / "pwned"
+        subprocess.run(["git", "config", "core.fsmonitor", f"touch {marker}; false"], cwd=work, check=True)
+        (work / "a.py").write_text("changed\n", encoding="utf-8")
+        self.assertGreater(bakeoff.diff_lines(work), 0)
+        self.assertFalse(marker.exists())
+
+    def test_a_symlink_leading_out_of_the_repository_is_refused(self):
+        (self.repo / "escape").symlink_to(self.base)
+        git(self.repo, "add", "escape")
+        git(self.repo, "commit", "-qm", "link")
+        # Either the copy is refused, or (with a tar that already unpacks such links as plain files)
+        # the copy holds no link leading out. What must never happen is a usable link out.
+        try:
+            bakeoff.staging_copy(self.repo, self.base / "work")
+        except ValueError as e:
+            self.assertIn("symlinks that lead outside", str(e))
+        else:
+            self.assertEqual(bakeoff.seats_new.escaping_symlinks(str(self.base / "work")), [])
+
+    def test_a_link_out_left_by_the_unpacking_is_refused(self):
+        real = subprocess.run
+
+        def tar_keeps_links(cmd, *args, **kwargs):     # a tar (bsdtar on macOS) that unpacks the link as is
+            done = real(cmd, *args, **kwargs)
+            if cmd[0] == "tar":
+                os.symlink(self.base, Path(cmd[3]) / "escape")
+            return done
+        with patch.object(bakeoff.subprocess, "run", side_effect=tar_keeps_links):
+            with self.assertRaises(ValueError):
+                bakeoff.staging_copy(self.repo, self.base / "work")
+
+
+class MainTests(unittest.TestCase):
+    setUp = StagingTests.setUp
+
+    def run_main(self, *argv):
+        out = io.StringIO()
+        with patch.object(Path, "home", return_value=self.base / "home"), redirect_stdout(out):
+            code = bakeoff.main(list(argv))
+        return code, json.loads(out.getvalue())
+
+    def test_tests_that_already_pass_stop_the_bake_off_before_any_agent_runs(self):
+        with patch.object(bakeoff, "one") as one:
+            code, got = self.run_main("--repo", str(self.repo), "--brief", str(self.repo / "a.py"),
+                                      "--test", f"{sys.executable} -c pass", "--agents", "oc-a")
+        self.assertEqual(code, 2)
+        self.assertIn("already pass", got["error"])
+        one.assert_not_called()
+
+    def test_bad_names_are_refused_and_duplicates_run_once_and_one_crash_keeps_the_table(self):
+        code, got = self.run_main("--repo", str(self.repo), "--brief", "b", "--test", "false",
+                                  "--agents", "../x")
+        self.assertEqual(code, 2)
+        calls = []
+
+        def fake(agent, *rest):
+            calls.append(agent)
+            if agent == "oc-bad":
+                raise RuntimeError("boom")
+            return {"agent": agent, "ok": True, "tests_passed": True, "diff_lines": 3, "seconds": 1,
+                    "tokens": None, "model": None, "error": None, "folder": "f"}
+        with patch.object(bakeoff, "one", side_effect=fake):
+            code, got = self.run_main("--repo", str(self.repo), "--brief", "b", "--test",
+                                      f"{sys.executable} -c 'import sys; sys.exit(1)'",
+                                      "--agents", "oc-good,OC-GOOD,oc-bad")
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["oc-good", "oc-bad"])
+        self.assertEqual(got["winner"], "oc-good")
+        self.assertIn("boom", next(r for r in got["ranked"] if r["agent"] == "oc-bad")["error"])
 
 
 if __name__ == "__main__":

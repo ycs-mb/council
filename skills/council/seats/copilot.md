@@ -4,11 +4,11 @@ Verified live on macOS with Copilot CLI 1.0.128 (2026-12-17): one read round (on
 
 **Consult only.** `ask.py` refuses `--write` for this seat and `runner.py` never builds with it. Copilot is a scarce, counted quota (a few free requests): use it when the user names it.
 
-Like OpenCode, it runs several model families, so a bare `copilot` seat has an unknown family and `runner.py` will not use it for a review. Give the agent a `family` in the roster (`--family gemini`, for instance) or a model Council can read the vendor from.
+Like OpenCode, it runs several model families, so a bare `copilot` seat has an unknown family and `runner.py` will not use it for a review. To review or inspect, the agent needs a model Council can read the vendor from (`--model` on the agent or the command line): Copilot's `auto` picks the vendor on its own side, so a `family` alone is only trusted for consulting. After the round, a reported model from another family than the one checked makes `runner.py` refuse the result.
 
 ## How the script calls it
 
-`copilot -p <short pointer to the brief> -C <project> --output-format json --no-ask-user --no-custom-instructions --disable-builtin-mcps --no-auto-update --deny-tool shell --deny-tool write --deny-tool memory --session-id <uuid> --add-dir <each read folder> --add-dir <run folder> [--model <id>] --max-ai-credits <n>`, with `COPILOT_ALLOW_PROCESS_SPAWN=0` in its environment. No `--allow-all`, `--allow-all-tools`, `--allow-tool` or `--yolo`, ever: in `-p` mode a tool request that no rule allows is denied, and a deny rule wins over every allow.
+`copilot -p <short pointer to the brief> -C <project> --output-format json --no-ask-user --no-custom-instructions --disable-builtin-mcps --no-auto-update --disallow-temp-dir --available-tools view --available-tools glob --available-tools rg --deny-tool shell --deny-tool write --deny-tool memory --deny-tool url --deny-tool 'read(.env)' --deny-tool 'read(.env.*)' --session-id <uuid> --add-dir <each read folder> --add-dir <run folder> [--model <id>] --max-ai-credits <n>`, with `COPILOT_ALLOW_PROCESS_SPAWN=0`, `COPILOT_ALLOW_ALL=false`, `COPILOT_PLUGIN_DIR_ONLY=true` and `COPILOT_AUTO_UPDATE=false` in its environment. The flags and variable names after the first live check come from `copilot --help` and `copilot help environment` on 1.0.128 and parse there; their effect on a live round has not been checked yet. No `--allow-all`, `--allow-all-tools`, `--allow-tool` or `--yolo`, ever: in `-p` mode a tool request that no rule allows is denied, and a deny rule wins over every allow.
 
 - **`--max-ai-credits` must be at least 30.** A cap of 1 is refused at launch ("Use at least 30 AI credits"), so a roster `max_credits` below 30 is raised to 30. The read round that was checked used about 0.2 credit.
 - **The session id is ours.** A new conversation takes a UUID that `ask.py` or `runner.py` chooses; the same `--session-id` resumes it, and the CLI echoes it in `session.start` and in the closing `result`. A result under a different id is treated as an unconfirmed conversation.
@@ -17,8 +17,8 @@ Like OpenCode, it runs several model families, so a bare `copilot` seat has an u
 ## What was verified
 
 - **It cannot write or run anything.** Asked to create `x.txt` and run `echo 1`, the shell command (`bash`) came back `Permission to run this tool was denied due to the following rules: shell`, the patch (`apply_patch`) was denied by `write`, and no file was created. Reading `hello.txt` with `view` worked.
-- **Plugins and hooks.** The user's `awesome-copilot` plugin tried to start an MCP server and was stopped by `COPILOT_ALLOW_PROCESS_SPAWN=0` (the stream says so). No hook ran. `COPILOT_HOME` was therefore **not** relocated.
-- **Not switched off:** the user's personal skills (`~/.copilot/skills`) are still listed to the model, and URLs the user already approved in `~/.copilot/settings.json` (`allowedUrls`) stay approved for the guest's web tools. Custom instructions (AGENTS.md and the like) are off.
+- **Plugins and hooks.** A plugin's MCP server tried to start an MCP server and was stopped by `COPILOT_ALLOW_PROCESS_SPAWN=0` (the stream says so). No hook ran. `COPILOT_HOME` was therefore **not** relocated.
+- **Not switched off:** the user's personal skills (`~/.copilot/skills`) are still listed to the model, URLs the user already approved (`allowedUrls`) are covered by `--deny-tool url`, and the web tools are no longer offered at all. Custom instructions (AGENTS.md and the like) are off.
 - Commands Copilot itself calls read-only run without asking in `-p` mode, which is why `shell` is denied outright rather than left to the prompt.
 
 ## What the stream looks like
