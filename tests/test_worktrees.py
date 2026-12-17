@@ -16,7 +16,7 @@ worktrees = importlib.util.module_from_spec(SPEC)
 with patch.object(sys, "path", sys.path.copy()):
     SPEC.loader.exec_module(worktrees)
 
-IDENT = ("-c", "user.name=t", "-c", "user.email=t@t")
+IDENT = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
 
 
 def git(cwd, *args):

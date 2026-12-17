@@ -981,6 +981,75 @@ class AskTests(unittest.TestCase):
             settings = ask.codex_user_config()
         self.assertEqual(settings.get("model"), "local-model")
 
+    def make_repo(self):
+        for args in (("init", "-q", "-b", "main"), ("add", "-A"),
+                     ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "base")):
+            if args[0] == "add":
+                (self.project / "a.txt").write_text("1\n")
+            subprocess.run(["git", *args], cwd=self.project, check=True, capture_output=True)
+
+    def test_write_worktree_creates_and_uses_a_council_worktree(self):
+        self.make_repo()
+        code, result = self.invoke("codex", extra=["--write", "worktree", "--label", "csv"])
+        self.assert_answer(code, result)
+        wt = result["worktree"]
+        self.assertTrue(Path(wt["path"]).is_relative_to(self.home / "worktrees"))
+        self.assertTrue(wt["branch"].startswith("council/codex/csv-"))
+        self.assertEqual(result["write_dir"], Path(wt["path"]).as_posix())
+        self.assertEqual(Path(self.invocation_record()["cwd"]).resolve(), Path(wt["path"]).resolve())
+        self.assertEqual(self.meta(result)["write_dirs"], [Path(wt["path"]).as_posix()])
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(status.stdout, "")        # the project tree itself is untouched
+
+    def test_with_uncommitted_copies_the_projects_unsaved_files(self):
+        self.make_repo()
+        (self.project / "a.txt").write_text("2\n")
+        code, result = self.invoke("codex", extra=["--write", "worktree", "--with-uncommitted"])
+        self.assert_answer(code, result)
+        self.assertEqual((Path(result["worktree"]["path"]) / "a.txt").read_text(), "2\n")
+
+    def test_with_uncommitted_needs_a_worktree(self):
+        code, result = self.invoke("codex", extra=["--write", "auto", "--with-uncommitted"])
+        self.assert_refused(code, result, "--with-uncommitted")
+
+    def test_follow_up_reuses_the_same_worktree(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", "worktree"])
+        self.assert_answer(code, second)
+        self.assertEqual(first["worktree"]["path"], second["worktree"]["path"])
+
+    def test_follow_up_refuses_a_worktree_that_was_removed(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        subprocess.run(["git", "worktree", "remove", first["worktree"]["path"]], cwd=self.project,
+                       check=True, capture_output=True)
+        code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", "worktree"])
+        self.assert_refused(code, second, "was removed")
+
+    def test_worktree_outside_a_repository_root_is_refused(self):
+        code, result = self.invoke("codex", extra=["--write", "worktree"])
+        self.assert_refused(code, result, "cannot make a worktree")
+
+    def test_gemini_worktree_is_refused_until_verified(self):
+        self.make_repo()
+        code, result = self.invoke("gemini", extra=["--write", "worktree"])
+        self.assert_refused(code, result, "use --write auto")
+        self.assertFalse((self.home / "worktrees").exists())
+
+    def test_writing_into_a_tree_another_round_is_writing_is_refused(self):
+        self.make_repo()
+        with patch.object(ask.worktrees, "busy_writers", return_value=["/some/run"]):
+            code, result = self.invoke("codex", extra=["--write", str(self.project)])
+        self.assert_refused(code, result, "another council round is writing")
+
+    def test_a_follow_up_is_not_its_own_rival(self):
+        _, first = self.invoke("codex", extra=["--write", str(self.project)])
+        with patch.object(ask.worktrees, "busy_writers", return_value=[]) as busy:
+            code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", str(self.project)])
+        self.assert_answer(code, second)
+        self.assertEqual(Path(busy.call_args.kwargs["exclude"]).resolve(), Path(first["run_dir"]).resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

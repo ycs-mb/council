@@ -60,6 +60,7 @@ WINDOWS = os.name == "nt"
 # saved choices and the Codex MCP listing. Reusing it keeps the two scripts from drifting apart.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as plan_runner  # noqa: E402
+import worktrees  # noqa: E402
 
 EXE = {seat: info["exe"] for seat, info in plan_runner.roster.SEATS.items()}
 
@@ -705,6 +706,8 @@ def work(a):
             profile = plan_runner.roster.resolve(ALIASES[name], CONFIG)
     if a.own and a.locked:
         raise Fail("--own and --locked are opposites; pass one")
+    if a.with_uncommitted and a.write != "worktree":
+        raise Fail("--with-uncommitted only goes with --write worktree")
     # A named or verified guest wins. A direct first Ask can discover a guest
     # from local sign-in checks without calling every model or changing preferences.
     seat_asked = (profile or {}).get("seat") or plan_runner.saved_guest(CONFIG, a.host)
@@ -800,6 +803,22 @@ def work(a):
         # Work out the real write folder, then run every refusal on it, and only then create or
         # record anything: a refused round leaves no folder behind and no trace in the run record.
         automatic = a.write == "auto"
+        via_worktree = a.write == "worktree"
+        if via_worktree:
+            if seat == "gemini" and not CONFIG.get("gemini_worktrees"):
+                raise Fail("gemini in a worktree has not been verified to stay out of the main repository's "
+                           ".git folder; use --write auto")
+            if meta.get("worktree"):
+                if not Path(meta["worktree"]["path"]).is_dir():
+                    raise Fail(f"the worktree of this run ({meta['worktree']['path']}) was removed; start a new run")
+            else:
+                try:
+                    meta["worktree"] = worktrees.create(meta["cwd"], agent=meta.get("agent") or seat,
+                                                        label=a.label or brief_src.stem,
+                                                        with_uncommitted=a.with_uncommitted)
+                except worktrees.WorktreeError as e:
+                    raise Fail(f"cannot make a worktree: {e}")
+            a.write = meta["worktree"]["path"]
         write = None
         if automatic:
             # A folder outside every project: safe for any seat, and the only confined choice for gemini.
@@ -808,6 +827,11 @@ def work(a):
                 f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{seat}-{slug(a.label or brief_src.stem)}-{secrets.token_hex(2)}")
         elif a.write:
             write = a.write
+        if write and not automatic and not via_worktree:
+            busy = worktrees.busy_writers(write, exclude=run_dir)
+            if busy:
+                raise Fail(f"another council round is writing into {fwd(write)} ({busy[0]}); "
+                           "use --write worktree so the two do not collide")
         if write and (inside(run_dir, write) or inside(write, run_dir)):
             raise Fail(f"the run folder {run_dir} and the write folder {fwd(write)} overlap, so the guest could "
                        "edit the runner's own records. Keep the two apart.")
@@ -936,6 +960,7 @@ def work(a):
             "verdict": verdict, "can_continue": bool(meta.get("session_id")) and not keep_lock,
             "model": entry["model"], "model_source": entry["model_source"], "mode": entry["mode"],
             "write_dir": entry["write_dir"], "writable_area": entry["writable_area"],
+            "worktree": meta.get("worktree"),
             "beyond_write_folder": ([x for x in a.allow if x in ("shell", "project-writes", "images")]
                                     + (["own-setup"] if own_setup(a) else [])) or None,
             "guest_setup": guest_setup(a),
@@ -1030,8 +1055,11 @@ def main(argv=None):
     ap.add_argument("--label", help="short name used in the default run folder")
     ap.add_argument("--cwd", help="project folder the agent works from (default: current folder)")
     ap.add_argument("--read", action="append", default=[], help="another folder the agent may read (repeatable)")
-    ap.add_argument("--write", help="the one folder the agent may write into, or 'auto' for a new folder outside "
-                                    "every project. Without it the round is read-only.")
+    ap.add_argument("--write", help="the one folder the agent may write into, 'auto' for a new folder outside "
+                                    "every project, or 'worktree' for a git worktree of --cwd outside the project. "
+                                    "Without it the round is read-only.")
+    ap.add_argument("--with-uncommitted", action="store_true",
+                    help="with --write worktree: copy the project's uncommitted and untracked files into the new worktree")
     ap.add_argument("--allow", action="append", default=[],
                     help="extra abilities, each needing the user's OK. "
                          "gemini: images, web, shell, project-writes. claude: shell. (repeatable)")
