@@ -47,6 +47,21 @@ class FamilyTests(unittest.TestCase):
     def test_multi_family_seat_without_model_is_unknown(self):
         self.assertEqual(roster.family_of("multi", None), "unknown")
 
+    def test_degenerate_model_ids_are_unknown_not_a_crash_or_empty(self):
+        for model in ("/", "~", "openrouter/", "opencode/~", "-", "", " "):
+            with self.subTest(model=model):
+                self.assertEqual(roster.family_of("multi", model), "unknown")
+
+    def test_family_override_is_only_for_multi_family_seats(self):
+        config = {"agents": {"m": {"seat": "multi", "model": "x/y", "family": " Kimi "}}}
+        self.assertEqual(roster.resolve("m", config)["family"], "kimi")
+        for seat in ("claude", "codex", "gemini"):
+            with self.subTest(seat=seat), self.assertRaises(ValueError):
+                roster.validate_agent("liar", {"seat": seat, "model": "opus", "family": "gemini"})
+        # A bad entry that reached the config by hand is skipped, never trusted.
+        self.assertNotIn("liar", roster.agents({"agents": {"liar": {"seat": "claude", "family": "Gemini"}}}))
+        self.assertEqual(roster.resolve("claude", {})["family"], "claude")
+
 
 CONFIG = {"agents": {
     "opus": {"seat": "claude", "model": "opus", "effort": "high", "roles": ["consult", "build"],
@@ -112,6 +127,26 @@ class ValidateTests(unittest.TestCase):
         for name, entry in bad:
             with self.subTest(name=name, entry=entry), self.assertRaises(ValueError):
                 roster.validate_agent(name, entry)
+
+    def test_more_bad_agents_are_refused(self):
+        bad = [
+            ("x", {"seat": "codex", "model": "--dangerous"}),
+            ("x", {"seat": "codex", "model": "two words"}),
+            ("x", {"seat": "codex", "model": "tab\tid"}),
+            ("x", {"seat": "codex", "max_credits": True}),
+        ]
+        for name, entry in bad:
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                roster.validate_agent(name, entry)
+
+    def test_roles_are_deduped_and_lists_are_copied(self):
+        entry = {"seat": "codex", "roles": ["build", "consult", "build"], "good_for": ["a"]}
+        clean = roster.validate_agent("x", entry)
+        self.assertEqual(clean["roles"], ["build", "consult"])
+        clean["roles"].append("zzz")
+        clean["good_for"].append("zzz")
+        self.assertEqual(entry["roles"], ["build", "consult", "build"])
+        self.assertEqual(entry["good_for"], ["a"])
 
     def test_remove_unknown_agent_is_an_error(self):
         with self.assertRaises(ValueError):

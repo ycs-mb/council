@@ -17,7 +17,7 @@ Claude Code running **Sonnet** is the only host and makes every decision. It wor
 
 - **Seat** — one CLI Council can drive: `claude`, `codex`, `gemini` (via `agy`), and new `opencode`, `copilot`.
 - **Agent (profile)** — a name in the roster that expands to `seat + model + effort + roles + cost + good_for`. Any place that takes a seat name today also takes an agent name.
-- **Family** — who trained the model. Fixed for single-family seats (`claude`, `codex`, `gemini`); derived from the model prefix for `opencode` and `copilot` (`deepseek/…` → deepseek, `moonshotai/…` → kimi, `z-ai/…` → glm, `qwen/…` → qwen, `minimax/…` → minimax, `anthropic/…` → claude, `openai/…` → codex, `google/…` → gemini). Every "must be another family" rule compares families, not seats.
+- **Family** — who trained the model. Fixed for single-family seats (`claude`, `codex`, `gemini`); derived from the model prefix for `opencode` and `copilot` (`deepseek/…` → deepseek, `moonshotai/…` → kimi, `z-ai/…` → glm, `qwen/…` → qwen, `minimax/…` → minimax, `anthropic/…` → claude, `openai/…` → codex, `google/…` → gemini). An agent entry may set `family` explicitly only on a multi-family seat (`opencode`, `copilot`); on a single-family seat it is refused, so a Claude agent can never be recorded as another family. Every "must be another family" rule compares families, not seats.
 
 ## Parts
 
@@ -33,6 +33,8 @@ Each part is its own plan in `docs/superpowers/plans/` and its own PR from a bra
 
 ## Starter roster (written by `/council setup`, edited by the user)
 
+An agent name must differ from every seat name (`copilot` is a seat, so its starter agent is `copilot-std`).
+
 | Agent | Seat | Model | Roles | Cost |
 |---|---|---|---|---|
 | `opus` | claude | `opus` (effort high) | consult, build | premium |
@@ -47,7 +49,7 @@ Each part is its own plan in `docs/superpowers/plans/` and its own PR from a bra
 | `oc-minimax` | opencode | `openrouter/minimax/minimax-m4` | consult | low |
 | `oc-free` | opencode | `openrouter/z-ai/glm-5.3:free` | consult | free |
 | `oc-coder` | opencode | bake-off winner; provisional `openrouter/moonshotai/kimi-k2.7-code` | build | low |
-| `copilot` | copilot | Copilot default | consult | scarce, `max_credits: 1` |
+| `copilot-std` | copilot | Copilot default | consult | scarce, `max_credits: 1` |
 
 Model ids are pinned (no `~…-latest` aliases) so run records say exactly which model reviewed what. "Newest flagship" was read from version numbers in `opencode models`, not from benchmarks; the bake-off picks the builder on the user's own code.
 

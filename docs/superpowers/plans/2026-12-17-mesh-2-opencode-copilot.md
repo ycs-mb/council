@@ -612,7 +612,7 @@ def copilot_round(a, meta, n, files):
   1. `oc-free` read round: tries to write and run a command → both refused, nothing on disk changed (`git status` clean).
   2. `oc-free` follow-up keeps memory.
   3. `oc-coder` write round with `--write auto`: files appear only in the staging folder.
-  4. `copilot` read round (1 credit): write/shell refused; answer returned.
+  4. `copilot-std` read round (1 credit): write/shell refused; answer returned.
   5. `runner.py review --reviewer oc-glm` on a tiny plan: valid structured review.
 - [ ] Commit `git commit -am "docs: live validation of opencode and copilot"`
 
