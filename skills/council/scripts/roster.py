@@ -15,7 +15,8 @@ SEATS = {
     "copilot": {"exe": "copilot", "name": "GitHub Copilot", "family": None},
 }
 
-# First path part of a model id (after an "openrouter/" or "opencode/" router prefix) -> family.
+# First path part of a model id (after a router prefix) -> family. A vendor that is not listed is
+# "unknown", never a family of its own: an unknown family cannot review or inspect.
 VENDOR_FAMILY = {
     "anthropic": "claude", "claude": "claude",
     "openai": "codex", "gpt": "codex",
@@ -23,7 +24,10 @@ VENDOR_FAMILY = {
     "deepseek": "deepseek", "moonshotai": "kimi", "kimi": "kimi",
     "z-ai": "glm", "glm": "glm", "qwen": "qwen", "minimax": "minimax",
 }
-ROUTERS = ("openrouter", "opencode")
+# Providers that only route to other vendors' models: the vendor is the next part of the id. Names are
+# the ones `opencode models` prints plus the cloud routers OpenCode and Copilot can be configured with.
+ROUTERS = ("openrouter", "opencode", "github-copilot", "azure", "azure-openai", "amazon-bedrock", "bedrock",
+           "vertex", "google-vertex", "google-vertex-anthropic")
 
 
 def family_of(seat: str, model: str | None = None) -> str:
@@ -35,9 +39,20 @@ def family_of(seat: str, model: str | None = None) -> str:
         parts = parts[1:]
     if not parts:
         return "unknown"
-    # "vendor/model" names the vendor; a bare "model-name" starts with it ("gpt-6", "claude-…").
+    # "vendor/model" names the vendor; a bare "model-name" starts with it ("gpt-6", "claude-...").
     vendor = parts[0] if len(parts) > 1 else re.split(r"[-_.]", parts[0])[0]
-    return VENDOR_FAMILY.get(vendor, vendor) if vendor else "unknown"
+    if re.fullmatch(r"o\d+", vendor):          # OpenAI's reasoning models: o3, o4-mini
+        return "codex"
+    return VENDOR_FAMILY.get(vendor, "unknown") if vendor else "unknown"
+
+
+def agent_family(seat: str, model: str | None, override: str | None = None) -> str:
+    """The family a run will really be: fixed for single-family seats; on a multi-family seat the model
+    decides when its vendor is known, and only otherwise does the roster's own `family` word count."""
+    derived = family_of(seat, model)
+    if SEATS[seat]["family"] or derived != "unknown":
+        return derived
+    return override or "unknown"
 
 
 ROLES = ("consult", "build")
@@ -114,18 +129,19 @@ def agents(config: dict) -> dict:
     return check_agents(config)[0]
 
 
-def resolve(name: str, config: dict) -> dict:
-    """An agent or seat name -> what to launch and which family it is. KeyError if unknown."""
+def resolve(name: str, config: dict, model: str | None = None) -> dict:
+    """An agent or seat name -> what to launch and which family it is. KeyError if unknown.
+    `model` is a command-line override: it decides the family but leaves the entry's own model as is."""
     key = (name or "").lower()
     roster = agents(config)
     if key in roster:
         e = roster[key]
         return {"agent": key, "seat": e["seat"], "model": e.get("model"), "effort": e.get("effort"),
-                "family": SEATS[e["seat"]]["family"] or e.get("family") or family_of(e["seat"], e.get("model")),
+                "family": agent_family(e["seat"], model or e.get("model"), e.get("family")),
                 "roles": e["roles"], "cost": e.get("cost"), "good_for": e["good_for"],
                 "max_credits": e.get("max_credits")}
     if key in SEATS:
-        return {"agent": None, "seat": key, "model": None, "effort": None, "family": family_of(key),
+        return {"agent": None, "seat": key, "model": None, "effort": None, "family": family_of(key, model),
                 "roles": list(ROLES), "cost": None, "good_for": [], "max_credits": None}
     raise KeyError(name)
 

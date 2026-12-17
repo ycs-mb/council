@@ -94,7 +94,7 @@ elif '--no-ask-user' in sys.argv:  # Copilot: JSONL events, the session id we pa
         print(json.dumps({'type':'result','sessionId':sid,'exitCode':1,'usage':{'premiumRequests':0}}))
         sys.exit(1)
     if case != 'incomplete':
-        print(json.dumps({'type':'assistant.message','data':{'content':reply_text(),'model':'copilot-test',
+        print(json.dumps({'type':'assistant.message','data':{'content':reply_text(),'model':os.environ.get('FAKE_COPILOT_MODEL','copilot-test'),
                                                              'phase':'final_answer'}}))
     print(json.dumps({'type':'result','sessionId':sid,'exitCode':0,'usage':{'premiumRequests':1}}))
 elif '--disable-slash-commands' in sys.argv:  # Antigravity (agy): stream-json events, prompt in a file
@@ -699,7 +699,7 @@ class RunnerTests(unittest.TestCase):
             "oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4", "roles": ["consult"]},
             "oc-coder": {"seat": "opencode", "model": "openrouter/moonshotai/kimi-k2.7-code", "roles": ["build"]},
             "cp-kimi": {"seat": "copilot", "family": "kimi", "model": "kimi-pro", "roles": ["consult"], "max_credits": 40},
-            "cp-std": {"seat": "copilot", "family": "kimi", "roles": ["consult"]}})
+            "cp-std": {"seat": "copilot", "family": "kimi", "roles": ["consult"]}})   # no model: refused
         self.record = self.root / "fake-record.json"
 
     def invoke_new(self, reviewer, case="ok", extra=(), mode="review"):
@@ -739,9 +739,52 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--model") + 1], "kimi-pro")
         self.assertEqual(record["session_id"], argv[argv.index("--session-id") + 1])
         self.assertEqual(seen["cwd"], str(self.repo))
-        code, record, _, _ = self.invoke_new("cp-std")
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(self.record.read_text())["argv"].count("--model"), 0)
+
+    def test_a_model_override_cannot_launder_a_same_family_reviewer(self):
+        self.new_seat_agents()
+        for extra in (("--model", "openrouter/anthropic/claude-x"), ("--model", "claude-sonnet-5-5")):
+            with self.subTest(extra=extra), patch.object(runner, "execute", wraps=runner.execute) as launch:
+                code, record, _, error = self.invoke_new("oc-glm", extra=extra)
+                self.assertEqual((code, record), (1, None))
+                self.assertIn("another model family", error)
+                launch.assert_not_called()
+        # the same override with a model from a different family than the host is fine
+        code, record, _, error = self.invoke_new("oc-glm", extra=("--model", "openrouter/z-ai/glm-5.3"))
+        self.assertEqual((code, record["family"]), (0, "glm"), error)
+
+    def test_a_model_override_cannot_launder_an_inspector_of_the_builders_family(self):
+        self.new_seat_agents()
+        (self.repo / "new.py").write_text("print(1)\n")
+        with patch.object(runner, "execute", wraps=runner.execute) as launch:
+            env = {"FAKE_RECORD": str(self.record), "FAKE_MARK": str(self.root / "fake-mark")}
+            with patch.dict(os.environ, env):
+                code, record, _, error = self.invoke(mode="inspect", extra=(
+                    "--inspector", "oc-glm", "--builder", "codex", "--base", self.base,
+                    "--model", "openrouter/openai/gpt-6"))
+        self.assertEqual((code, record), (1, None))
+        self.assertIn("another model family", error)
+        launch.assert_not_called()
+
+    def test_a_multi_family_agent_needs_a_model_to_review_or_inspect(self):
+        self.new_seat_agents()
+        with patch.object(runner, "execute", wraps=runner.execute) as launch:
+            code, record, _, error = self.invoke_new("cp-std")           # family set, model left to Copilot's `auto`
+            self.assertEqual((code, record), (1, None))
+            self.assertIn("needs a model", error)
+            launch.assert_not_called()
+        # naming one on the command line is enough
+        code, record, _, error = self.invoke_new("cp-std", extra=("--model", "kimi-pro"))
+        self.assertEqual((code, record["family"]), (0, "kimi"), error)
+
+    def test_a_result_from_a_model_of_another_family_than_claimed_is_refused(self):
+        self.new_seat_agents()
+        with patch.dict(os.environ, {"FAKE_COPILOT_MODEL": "claude-sonnet-5-5"}):
+            code, record, _, _ = self.invoke_new("cp-kimi")
+        self.assertEqual((code, record["status"]), (1, "failed"))
+        self.assertIn("family", record["error"])
+        # a model id whose vendor cannot be read is accepted: nothing contradicts the claim
+        code, record, _, _ = self.invoke_new("cp-kimi")
+        self.assertEqual((code, record["status"]), (0, "completed"))
 
     def test_a_reply_without_a_valid_review_gets_one_retry_in_the_same_session(self):
         self.new_seat_agents()

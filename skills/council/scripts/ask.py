@@ -751,12 +751,9 @@ def say(a):
 def guest_family(profile, seat, model):
     """Who trained the model this run will use. Fixed for single-family seats. On a multi-family seat
     (opencode, copilot) it follows the model actually asked for, so `--model openai/...` on a GLM agent
-    makes it a codex-family guest, unless the user's roster entry names a family on purpose."""
-    fixed = plan_runner.roster.SEATS[seat]["family"]
-    if fixed:
-        return fixed
+    makes it a codex-family guest, unless the model's vendor is not one we know and the user's roster entry names a family."""
     entry = plan_runner.roster.agents(CONFIG).get((profile or {}).get("agent") or "") or {}
-    return entry.get("family") or plan_runner.roster.family_of(seat, model)
+    return plan_runner.roster.agent_family(seat, model, entry.get("family"))
 
 
 def work(a):

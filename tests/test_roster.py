@@ -38,7 +38,21 @@ class FamilyTests(unittest.TestCase):
             "anthropic/claude-haiku": "claude",
             "gpt-6-luna": "codex",
             "claude-sonnet-5-5": "claude",
-            "mystery/thing-1": "mystery",
+            "mystery/thing-1": "unknown",     # an unknown vendor is not a family of its own
+            "somevendor/x": "unknown",
+            "opencode/big-pickle": "unknown",
+            "github-copilot/claude-sonnet-4.5": "claude",
+            "github-copilot/gpt-5": "codex",
+            "amazon-bedrock/anthropic.claude-sonnet-4-5": "claude",
+            "azure/gpt-5": "codex",
+            "vertex/gemini-3-pro": "gemini",
+            "google-vertex/gemini-3-pro": "gemini",
+            "o3": "codex",
+            "o4-mini": "codex",
+            "openai/o3": "codex",
+            "azure/o3-mini": "codex",
+            "openrouter/openai/o4-mini": "codex",
+            "openrouter/~z-ai/glm-5.4": "glm",
         }
         for model, family in cases.items():
             with self.subTest(model=model):
@@ -111,6 +125,24 @@ class ResolveTests(unittest.TestCase):
 
     def test_names_lists_seats_then_agents(self):
         self.assertEqual(roster.names(CONFIG), ["claude", "codex", "gemini", "opencode", "copilot", "haiku", "opus"])
+
+
+class AgentFamilyTests(unittest.TestCase):
+    def test_the_model_decides_when_it_names_a_known_vendor_and_the_override_covers_the_rest(self):
+        f = roster.agent_family
+        self.assertEqual(f("opencode", "openrouter/anthropic/claude-x", "glm"), "claude")   # the lie loses
+        self.assertEqual(f("opencode", "openrouter/z-ai/glm-5.4", None), "glm")
+        self.assertEqual(f("opencode", "somevendor/x", "kimi"), "kimi")                     # unmapped: user's word
+        self.assertEqual(f("opencode", "somevendor/x", None), "unknown")
+        self.assertEqual(f("copilot", None, "gemini"), "gemini")
+        self.assertEqual(f("claude", "openrouter/z-ai/glm-5.4", "glm"), "claude")           # fixed seats never move
+
+    def test_resolve_takes_a_model_override_into_account(self):
+        config = {"agents": {"oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"}}}
+        self.assertEqual(roster.resolve("oc-glm", config)["family"], "glm")
+        got = roster.resolve("oc-glm", config, model="openrouter/anthropic/claude-x")
+        self.assertEqual(got["family"], "claude")
+        self.assertEqual(got["model"], "openrouter/z-ai/glm-5.4")      # the roster entry itself is unchanged
 
 
 class NewSeatTests(unittest.TestCase):

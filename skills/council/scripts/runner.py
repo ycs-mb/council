@@ -701,7 +701,9 @@ def run(args) -> int:
     agent = args.provider or (roles["builder"] if args.mode == "build" else
                               roles["inspector"] if args.mode == "inspect" else roles["reviewer"])
     try:
-        profile = roster.resolve(agent, config)
+        # The model that will really run decides the family on a multi-family seat, so `--model` cannot
+        # turn a same-family guest into an apparent outsider.
+        profile = roster.resolve(agent, config, model=args.model)
     except KeyError:
         raise RunError(f"Unknown seat or agent '{agent}'. `runner.py agents` lists them.") from None
     provider = profile["seat"]
@@ -725,10 +727,15 @@ def run(args) -> int:
         raise RunError("OpenCode builds go through the hand-off level (ask.py --write), not this runner.")
     if args.mode == "build" and provider == "copilot":
         raise RunError("Copilot only gives opinions; it never builds.")
+    if args.mode in ("review", "inspect") and roster.SEATS[provider]["family"] is None and not args.model:
+        # Copilot's `auto` (and OpenCode's default) pick the vendor on the server side, so a family written
+        # in the roster cannot be trusted without a model that pins it.
+        raise RunError(f"'{agent}' runs many model families and needs a model to review or inspect: give the "
+                       "agent a model or pass --model, so the model that answers is the one whose family is checked.")
     if args.mode in ("review", "inspect") and profile["family"] == "unknown":
         # --provider reaches here without passing the role checks, which compare families.
-        raise RunError(f"'{agent}' runs many model families and none is set for it. Use an agent with a "
-                       "model (or a family) so its family is known.")
+        raise RunError(f"'{agent}' runs many model families and none is known for its model. Use an agent "
+                       "whose model names a known vendor (or set its family).")
     # Record the roles this call actually used, not only the defaults.
     if args.mode in ("review", "inspect"):
         roles["reviewer" if args.mode == "review" else "inspector"] = agent
@@ -875,6 +882,12 @@ def run(args) -> int:
                 raise RunError(f"{provider} exited {code} on the retry; inspect stdout.txt and stderr.txt.") from None
             parsed = parse_result(provider, args.mode, run_dir, bad.session)
         record.update(parsed)
+        observed = (parsed.get("observed_models") or [None])[0]
+        if roster.SEATS[provider]["family"] is None and observed:
+            seen = roster.family_of(provider, observed)
+            if seen != "unknown" and seen != profile["family"]:
+                raise RunError(f"{provider} answered with {observed} ({seen} family), not the {profile['family']} "
+                               "family this role was checked against; refusing the result.")
         if digest(plan.read_bytes()) != record["plan_sha256"]:
             raise RunError("Plan changed during the run; result cannot approve the current plan.")
         if before and snapshot(repo, args.base)["sha256"] != before["sha256"]:
