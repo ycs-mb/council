@@ -10,7 +10,8 @@ MAX_PRIOR = 10
 PRIOR_CHARS = 12_000
 FOCUS_CHARS = 4_000
 PHASES = {"review": "Plan review", "build": "Build", "inspect": "Inspection"}
-NAMES = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini"}
+NAMES = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini", "opencode": "OpenCode",
+         "copilot": "GitHub Copilot"}
 ALIASES = {"claude": r"Claude(?: Code)?", "codex": r"(?:OpenAI )?Codex",
            "gemini": r"(?:Google )?(?:Gemini|Antigravity)"}
 

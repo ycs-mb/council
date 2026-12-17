@@ -71,7 +71,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const names = {claude:"Claude",codex:"Codex",gemini:"Gemini",host:"Host",guest:"Guest"};
+const names = {claude:"Claude",codex:"Codex",gemini:"Gemini",opencode:"OpenCode",copilot:"GitHub Copilot",host:"Host",guest:"Guest"};
 const seat = key => Object.hasOwn(names,key) ? key : "guest";
 const esc = text => String(text ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const format = text => esc(text).replace(/\*\*([^\n*]+)\*\*/g,"<strong>$1</strong>").replace(/`([^`\n]+)`/g,"<code>$1</code>");
