@@ -39,7 +39,7 @@ def root_of(repo: Path) -> Path:
 def create(repo, *, agent: str, label: str, with_uncommitted: bool = False) -> dict:
     repo = root_of(Path(repo))
     tag = secrets.token_hex(2)
-    path = (council_home() / "worktrees" /
+    path = (council_home().resolve() / "worktrees" /
             f"{repo.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{_slug(agent)}-{tag}")
     branch = f"council/{_slug(agent)}/{_slug(label)}-{tag}"
     base = _git(repo, "rev-parse", "HEAD").strip()

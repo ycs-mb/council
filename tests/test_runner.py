@@ -1159,6 +1159,58 @@ class AgentSetupTests(unittest.TestCase):
         self.assertEqual((code, self.stderr), (0, ""))
         self.assertNotIn("warnings", json.loads(out))
 
+    def test_delegate_workspace_is_saved_alone_and_keeps_the_rest_of_the_setup(self):
+        config = Path(self.temp.name) / "config.json"
+        original = {"version": 1, "seats": ["claude", "codex"], "default_guest": {"claude": "codex"},
+                    "build_connectors": True}
+        config.write_text(json.dumps(original), encoding="utf-8")
+        code, out = self.main("setup", "--host", "claude", "--delegate-workspace", "same")
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(json.loads(out), {**original, "delegate_workspace": "same"})
+        self.assertEqual(json.loads(config.read_text(encoding="utf-8")), {**original, "delegate_workspace": "same"})
+        self.assertEqual(self.main("setup", "--host", "claude", "--delegate-workspace", "worktree")[0], 0)
+        self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["delegate_workspace"], "worktree")
+
+    def test_delegate_workspace_refuses_other_values_and_other_modes(self):
+        with self.assertRaises(SystemExit):
+            self.main("setup", "--host", "claude", "--delegate-workspace", "elsewhere")
+        code, _ = self.main("seats", "--host", "claude", "--delegate-workspace", "same")
+        self.assertEqual(code, 1)
+        self.assertIn("setup", self.stderr)
+        code, _ = self.main("setup", "--host", "claude", "--add-agent", "a", "--seat", "codex",
+                            "--delegate-workspace", "same")
+        self.assertEqual(code, 1)
+        self.assertFalse((Path(self.temp.name) / "config.json").exists())
+
+    def make_repo_with_worktree(self):
+        repo = Path(self.temp.name).resolve() / "proj"
+        repo.mkdir()
+        ident = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
+        for args in (("init", "-q", "-b", "main"), (*ident, "commit", "-q", "--allow-empty", "-m", "base")):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        wt = runner.worktrees.create(repo, agent="x", label="y")
+        return repo, wt
+
+    def test_worktrees_lists_and_prunes_only_on_yes(self):
+        repo, wt = self.make_repo_with_worktree()
+        code, out = self.main("worktrees", "--repo", str(repo))
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual([w["path"] for w in json.loads(out)["worktrees"]], [wt["path"]])
+        code, out = self.main("worktrees", "--repo", str(repo), "--prune")
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(json.loads(out), {"would_remove": [wt["path"]], "removed": []})
+        self.assertTrue(Path(wt["path"]).is_dir())
+        code, out = self.main("worktrees", "--repo", str(repo), "--prune", "--yes")
+        self.assertEqual(json.loads(out)["removed"], [wt["path"]])
+        self.assertFalse(Path(wt["path"]).exists())
+
+    def test_worktrees_outside_a_repository_is_a_plain_error(self):
+        plain = Path(self.temp.name) / "plain"
+        plain.mkdir()
+        code, _ = self.main("worktrees", "--repo", str(plain))
+        self.assertEqual(code, 1)
+        self.assertIn("claudex-loop:", self.stderr)
+
     def test_bad_agent_changes_nothing(self):
         code, _ = self.main("setup", "--host", "claude", "--add-agent", "Bad Name", "--seat", "codex")
         self.assertEqual(code, 1)
