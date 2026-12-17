@@ -38,7 +38,21 @@ class FamilyTests(unittest.TestCase):
             "anthropic/claude-haiku": "claude",
             "gpt-6-luna": "codex",
             "claude-sonnet-5-5": "claude",
-            "mystery/thing-1": "mystery",
+            "mystery/thing-1": "unknown",     # an unknown vendor is not a family of its own
+            "somevendor/x": "unknown",
+            "opencode/big-pickle": "unknown",
+            "github-copilot/claude-sonnet-4.5": "claude",
+            "github-copilot/gpt-5": "codex",
+            "amazon-bedrock/anthropic.claude-sonnet-4-5": "claude",
+            "azure/gpt-5": "codex",
+            "vertex/gemini-3-pro": "gemini",
+            "google-vertex/gemini-3-pro": "gemini",
+            "o3": "codex",
+            "o4-mini": "codex",
+            "openai/o3": "codex",
+            "azure/o3-mini": "codex",
+            "openrouter/openai/o4-mini": "codex",
+            "openrouter/~z-ai/glm-5.4": "glm",
         }
         for model, family in cases.items():
             with self.subTest(model=model):
@@ -110,7 +124,49 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(roster.check_agents({}), ({}, {}))
 
     def test_names_lists_seats_then_agents(self):
-        self.assertEqual(roster.names(CONFIG), ["claude", "codex", "gemini", "haiku", "opus"])
+        self.assertEqual(roster.names(CONFIG), ["claude", "codex", "gemini", "opencode", "copilot", "haiku", "opus"])
+
+
+class AgentFamilyTests(unittest.TestCase):
+    def test_the_model_decides_when_it_names_a_known_vendor_and_the_override_covers_the_rest(self):
+        f = roster.agent_family
+        self.assertEqual(f("opencode", "openrouter/anthropic/claude-x", "glm"), "claude")   # the lie loses
+        self.assertEqual(f("opencode", "openrouter/z-ai/glm-5.4", None), "glm")
+        self.assertEqual(f("opencode", "somevendor/x", "kimi"), "kimi")                     # unmapped: user's word
+        self.assertEqual(f("opencode", "somevendor/x", None), "unknown")
+        self.assertEqual(f("copilot", None, "gemini"), "gemini")
+        self.assertEqual(f("claude", "openrouter/z-ai/glm-5.4", "glm"), "claude")           # fixed seats never move
+
+    def test_resolve_takes_a_model_override_into_account(self):
+        config = {"agents": {"oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"}}}
+        self.assertEqual(roster.resolve("oc-glm", config)["family"], "glm")
+        got = roster.resolve("oc-glm", config, model="openrouter/anthropic/claude-x")
+        self.assertEqual(got["family"], "claude")
+        self.assertEqual(got["model"], "openrouter/z-ai/glm-5.4")      # the roster entry itself is unchanged
+
+
+class NewSeatTests(unittest.TestCase):
+    def test_new_seats_take_family_from_model(self):
+        self.assertEqual(roster.family_of("opencode", "openrouter/moonshotai/kimi-k3.1-pro"), "kimi")
+        self.assertEqual(roster.family_of("copilot", None), "unknown")
+
+    def test_family_override_works_on_the_new_multi_family_seats_only(self):
+        for seat in ("opencode", "copilot"):
+            got = roster.validate_agent("x", {"seat": seat, "family": "Kimi"})
+            self.assertEqual(got["family"], "kimi")
+        with self.assertRaises(ValueError):
+            roster.validate_agent("x", {"seat": "gemini", "family": "kimi"})
+
+    def test_an_agent_cannot_be_named_after_the_new_seats(self):
+        for name in ("opencode", "copilot"):
+            with self.assertRaises(ValueError):
+                roster.validate_agent(name, {"seat": "opencode"})
+
+    def test_an_opencode_agent_on_an_openai_model_is_the_codex_family(self):
+        config = {"agents": {"oc-gpt": {"seat": "opencode", "model": "openrouter/openai/gpt-6"}}}
+        self.assertEqual(roster.resolve("oc-gpt", config)["family"], "codex")
+        # resolved without a family override: the model decides
+        self.assertEqual(roster.resolve("opencode", config)["family"], "unknown")
 
 
 class ValidateTests(unittest.TestCase):

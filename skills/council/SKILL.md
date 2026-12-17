@@ -7,15 +7,17 @@ description: "Bring an agent from another model family (OpenAI Codex, Gemini thr
 
 You are the **host**: the agent the user is talking to. A **guest** is an agent from a different model family that you call through its command line. A different family does not share your blind spots, which is the whole point. This skill is how you bring a guest into the work, from one question up to a full plan, review, build and check loop.
 
-Three families can sit at the table. Read a seat's card before the first call to it in a session.
+Five seats can sit at the table. Read a seat's card before the first call to it in a session.
 
 | Seat | CLI | Card |
 |---|---|---|
 | `claude` | Claude Code (`claude`) | [seats/claude.md](seats/claude.md) |
 | `codex` | OpenAI Codex (`codex`) | [seats/codex.md](seats/codex.md) |
 | `gemini` | Google Antigravity (`agy`) | [seats/gemini.md](seats/gemini.md) |
+| `opencode` | OpenCode (`opencode`): consult and build, any model it knows | [seats/opencode.md](seats/opencode.md) |
+| `copilot` | GitHub Copilot (`copilot`): consult only, credit-capped | [seats/copilot.md](seats/copilot.md) |
 
-Know which one you are from your own runtime, not from what is installed: `host=claude` in Claude Code, `host=codex` in Codex, `host=gemini` in Antigravity.
+Know which one you are from your own runtime, not from what is installed: `host=claude` in Claude Code, `host=codex` in Codex, `host=gemini` in Antigravity. OpenCode and Copilot are guests only: they cannot be `--host`, are never picked as the automatic guest, and are not part of the connection check (a Copilot request is a counted premium request). Name them through an agent.
 
 ## First use
 
@@ -59,7 +61,24 @@ python SCRIPTS/runner.py setup --host <host> --add-agent <name> --seat <seat> --
 python SCRIPTS/runner.py setup --host <host> --remove-agent <name>
 ```
 
-Same family is judged by model family, not seat name. Opus reviewing for a Sonnet host is a second look, not an outside view. `runner.py` refuses a same-family reviewer or inspector unless the user saved a same-family guest. `ask.py` does not refuse; it reports `same_family: true` in its result, and you must say so to the user. A `consult`-only agent cannot be given `--write` or build, and a run keeps the roles it started with: naming another agent or seat on a continued run is refused. Only a seat that runs many families may set `--family` on an agent; Claude, Codex and Gemini agents always keep their seat's family.
+**OpenCode agents are how you reach DeepSeek, Kimi, GLM, Qwen and MiniMax.** The `opencode` seat runs any model OpenCode knows (`opencode models`), and each vendor counts as its own family, read from the model id (`openrouter/z-ai/glm-5.4` is `glm`; `openrouter/openai/gpt-6` is `codex`, so a Codex host gets a second look, not an outside view). A bare `opencode` or `copilot` seat has no model and so no known family: `runner.py` will not use it for a review or inspection, and `ask.py` reports its family as `unknown`. Copilot is consult-only and credit-capped (`--max-ai-credits` is at least 30; a lower roster value is raised to it).
+
+Starter roster for these seats (each line adds one agent; the model ids are pinned so a run record says exactly which model answered, and `opencode models` shows what is available to you):
+
+```
+python SCRIPTS/runner.py setup --host <host> --add-agent oc-deepseek --seat opencode --model openrouter/deepseek/deepseek-v4-pro --roles consult --cost low
+python SCRIPTS/runner.py setup --host <host> --add-agent oc-kimi --seat opencode --model openrouter/moonshotai/kimi-k3.1-pro --roles consult --cost low
+python SCRIPTS/runner.py setup --host <host> --add-agent oc-glm --seat opencode --model openrouter/z-ai/glm-5.4 --roles consult --cost low
+python SCRIPTS/runner.py setup --host <host> --add-agent oc-qwen --seat opencode --model openrouter/qwen/qwen4-max --roles consult --cost low
+python SCRIPTS/runner.py setup --host <host> --add-agent oc-minimax --seat opencode --model openrouter/minimax/minimax-m4 --roles consult --cost low
+python SCRIPTS/runner.py setup --host <host> --add-agent oc-free --seat opencode --model openrouter/z-ai/glm-5.3:free --roles consult --cost free
+python SCRIPTS/runner.py setup --host <host> --add-agent oc-coder --seat opencode --model openrouter/moonshotai/kimi-k2.7-code --roles build --cost low
+python SCRIPTS/runner.py setup --host <host> --add-agent copilot-std --seat copilot --family gemini --roles consult --cost scarce --max-credits 30
+```
+
+`oc-coder` is provisional: pick the builder on your own code with `python SCRIPTS/bakeoff.py` (see the script's header). It runs code the candidate agents write, so use a small throwaway project that holds nothing secret, and a task whose test fails before the work is done. `copilot-std` has no model, so it is for Ask rounds only: its family is what you wrote in `--family`, and Copilot's `auto` picks the real model on the server. To review or inspect with Copilot, give the agent a model (`--model <id from copilot --help>`) or pass `--model` on the call; the model that answers is then reported and checked against the family.
+
+Same family is judged by model family, not seat name. Opus reviewing for a Sonnet host is a second look, not an outside view. `runner.py` refuses a same-family reviewer or inspector unless the user saved a same-family guest. `ask.py` does not refuse; it reports `same_family: true` in its result, and you must say so to the user. A `consult`-only agent cannot be given `--write` or build, and a run keeps the roles it started with: naming another agent or seat on a continued run is refused. Only a seat that runs many families (`opencode`, `copilot`) may set `--family` on an agent; Claude, Codex and Gemini agents always keep their seat's family. On those two seats a run's family follows the model actually asked for, so `--model openrouter/openai/gpt-6` on a GLM agent makes it a `codex`-family guest, and a follow-up cannot switch a run to another family.
 
 ## Routing a build
 
@@ -126,9 +145,9 @@ The user can override per request ("do it in place"). Gemini builds keep `--writ
 
    The script saves everything in one run folder and prints one line of JSON. What the guest gets depends on the kind of round:
 
-   - **A read round (no `--write`) cannot change anything.** The guest can read the project and research on the web, and cannot write. It runs without the user's connectors and MCP servers, so it has nothing it could send, post or change. The user's hooks are off for `codex` and `claude`; `gemini` has no switch for plugin hooks, so use another seat when a run must be hook-free.
+   - **A read round (no `--write`) cannot change anything.** The guest can read the project and research on the web, and cannot write. It runs without the user's connectors and MCP servers, so it has nothing it could send, post or change. The user's hooks are off for `codex` and `claude`; `gemini` has no switch for plugin hooks, and neither does `opencode` (its skills and plugins are denied, but a plugin's own startup hook was not checked), so use another seat when a run must be hook-free. `opencode` and `copilot` read rounds cannot use the web or run commands and cannot read `.env` files; their reviews need a model on the agent (or `--model`) so the family that answers is the one that was checked, and a result from a model of another family than claimed is refused. `copilot` also needs the brief to carry whatever a command would have produced.
    - **A write round (`--write`) can write only in that folder** (a folder you name, `auto` for a new one outside every project, or `worktree`, see "Where delegated builds happen"), in one of three setups, reported as `guest_setup`:
-     - `standard`, the default: what a build needs, with none of the user's connectors. For `codex` that is its sandboxed shell with network and temp folders; `claude` and `gemini` get their file tools.
+     - `standard`, the default: what a build needs, with none of the user's connectors. For `codex` that is its sandboxed shell with network and temp folders; `claude` and `gemini` get their file tools; `opencode` gets its file tools held to the write folder by path rules (verified), and no shell.
      - `own` uses the user's own setup for that tool, including connectors. This requires a saved opt-in or explicit authorization to use `--own` for that round.
      - `locked` (`--locked`): file tools only. (`codex` keeps its sandboxed shell, with no network and no temp folders.) A conversation that had a locked or standard write round stays that way on later rounds; only `--own` widens it.
 
