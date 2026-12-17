@@ -670,6 +670,14 @@ def previous_record(path: Path, repo: Path, plan: Path, provider: str, mode: str
     return record
 
 
+def retry_budget(timeout, elapsed) -> int:
+    """Seconds the one retry may take: what is left of the round's timeout, so a retry never doubles it."""
+    left = int(timeout - elapsed)
+    if left < 30:
+        raise RunError(f"no time left for the retry ({int(elapsed)}s of {timeout}s used); raise --timeout or retry later.")
+    return left
+
+
 def run(args) -> int:
     repo = Path(args.repo).resolve(strict=True)
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repo, capture_output=True, timeout=30)
@@ -858,6 +866,7 @@ def run(args) -> int:
         print(json.dumps({"provider": provider, "model": args.model or "CLI default (unresolved)",
                           "mode": args.mode, "artifacts": str(run_dir)}), flush=True)
         child_env = guest_env(provider, run_dir) or provider_env(provider, prefix, config)
+        launched = time.time()
         code = execute(argv, prompt, repo, run_dir, args.timeout, child_env=child_env)
         record["exit_code"] = code
         if code:
@@ -876,7 +885,8 @@ def run(args) -> int:
                                     brief="retry.txt", **guest)
             save(run_dir / "command-retry.json", argv)
             record.update(retried=True, first_error=str(bad))
-            code = execute(argv, "", repo, run_dir, args.timeout, child_env=child_env)
+            code = execute(argv, "", repo, run_dir, retry_budget(args.timeout, time.time() - launched),
+                           child_env=child_env)
             record["exit_code"] = code
             if code:
                 raise RunError(f"{provider} exited {code} on the retry; inspect stdout.txt and stderr.txt.") from None
@@ -911,7 +921,7 @@ def run(args) -> int:
 
 # None: the CLI has no cheap local sign-in check, so the answer is "unknown" rather than a guess.
 SIGN_IN_CHECK = {"codex": ["login", "status"], "claude": ["auth", "status"], "gemini": ["models"],
-                 "opencode": ["auth", "list"], "copilot": None}
+                 "opencode": None, "copilot": None}   # `opencode auth list` exits 0 with nothing configured
 
 
 def windows_claude_candidate(prefix: list[str]) -> bool:

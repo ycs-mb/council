@@ -787,6 +787,20 @@ class RunnerTests(unittest.TestCase):
         code, record, _, _ = self.invoke_new("cp-kimi")
         self.assertEqual((code, record["status"]), (0, "completed"))
 
+    def test_the_retry_runs_inside_the_same_timeout_budget(self):
+        self.new_seat_agents()
+        timeouts = []
+        real = runner.execute
+
+        def spy(argv, prompt, repo, run_dir, timeout, **kw):
+            timeouts.append(timeout)
+            return real(argv, prompt, repo, run_dir, timeout, **kw)
+        with patch.object(runner, "execute", side_effect=spy):
+            code, record, _, error = self.invoke_new("oc-glm", case="bad_then_good", extra=("--timeout", "100"))
+        self.assertEqual((code, record.get("retried")), (0, True), (record, error))
+        self.assertEqual(timeouts[0], 100)
+        self.assertLessEqual(timeouts[1], 99)
+
     def test_a_reply_without_a_valid_review_gets_one_retry_in_the_same_session(self):
         self.new_seat_agents()
         for agent in ("oc-glm", "cp-kimi"):
@@ -1139,9 +1153,12 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(set(report["seats"]), set(runner.PROVIDERS))
         self.assertTrue(all(seat["installed"] and seat["version"] == "fake-cli 1.0"
                             for seat in report["seats"].values()))
-        # Copilot has no cheap local sign-in check: unknown, not a guess.
-        self.assertTrue(all(seat["signed_in"] for name, seat in report["seats"].items() if name != "copilot"))
+        # Copilot has no cheap local sign-in check, and `opencode auth list` exits 0 whether or not anything
+        # is configured (and a free model needs no login): unknown, not a guess.
+        self.assertTrue(all(seat["signed_in"] for name, seat in report["seats"].items()
+                            if name not in ("copilot", "opencode")))
         self.assertIsNone(report["seats"]["copilot"]["signed_in"])
+        self.assertIsNone(report["seats"]["opencode"]["signed_in"])
         self.assertEqual((report["needs_setup"], report["suggested_default_guest"]), (True, "gemini"))
         self.assertEqual(report["usable_guests"], ["gemini", "codex"])
         code, output, _ = self.run_main("seats", "--host", "claude", env={"FAKE_SIGNED_OUT": "1"})
@@ -1315,6 +1332,16 @@ class AgentRoleTests(unittest.TestCase):
     def test_a_gemini_agent_is_not_a_delegated_builder(self):
         with self.assertRaises(runner.RunError):
             runner.resolve_roles("claude", builder="agy-pro", config=self.CONFIG)
+
+
+class RetryBudgetTests(unittest.TestCase):
+    def test_the_retry_gets_what_is_left_of_the_timeout_not_a_second_full_one(self):
+        self.assertEqual(runner.retry_budget(1500, 400.4), 1099)
+        self.assertEqual(runner.retry_budget(600, 0), 600)
+        with self.assertRaisesRegex(runner.RunError, "no time left"):
+            runner.retry_budget(600, 590)
+        with self.assertRaises(runner.RunError):
+            runner.retry_budget(600, 900)
 
 
 class NewSeatReplyTests(unittest.TestCase):
