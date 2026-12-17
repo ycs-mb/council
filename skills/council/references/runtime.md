@@ -16,7 +16,11 @@ python RUNNER roles --host codex --builder claude
 python RUNNER review --host claude --repo PROJECT --plan docs/implementation.md
 python RUNNER review --host codex --repo PROJECT --plan docs/implementation.md
 python RUNNER review --host claude --reviewer gemini --repo PROJECT --plan docs/implementation.md
+python RUNNER agents
+python RUNNER review --host claude --reviewer codex-deep --repo PROJECT --plan docs/implementation.md
 ```
+
+`agents` lists the seats and the user's named agents (seat, model, effort, family, roles, cost). `--reviewer`, `--builder`, `--inspector` and `--provider` take a seat or an agent name; an agent launches its seat with its own model and effort. "Another family" rules compare model families, so an agent on the host's own seat is the same family as the host. Add and remove agents with `setup --add-agent NAME --seat SEAT [--model ID] [--effort E] [--roles consult,build] [--cost TIER] [--good-for A,B]` and `setup --remove-agent NAME`.
 
 Council supports Claude Code, Codex and Gemini through Antigravity (`agy`). The `seats` command checks availability. First use runs `ask.py --check --host <host>` to verify replies. Council derives the lineup from the tools that answered, with a fresh same-family session if only the host works. A named reviewer takes priority, followed by the user's saved choice and the automatic guest. The inspector is a fresh session, preferably from a family that neither planned nor reviewed the work. Before any checks or setup, the low-level role resolver retains the legacy Claude and Codex defaults.
 
@@ -58,7 +62,7 @@ The default timeout is 600 seconds, and 1,500 for Gemini, which is slower on its
 
 Validation rejects empty/malformed output, duplicate finding IDs, unsupported severity, material findings paired with APPROVED, missing coverage, and incomplete CLI turns. It cannot mechanically establish that a model's coverage or findings are truthful. Review the evidence; do not impose a minimum number of objections as a substitute.
 
-Records contain the plan SHA256, CLI version, requested model/effort, returned session UUID, usage when available and observed model keys when the provider returns them. For Codex, which reports no model, the runner also records `effective_model`, `effective_effort` and `effective_sandbox` when it can read them from Codex's session rollout under `$CODEX_HOME`. These are the settings the client applied, not a server confirmation, and are omitted when the rollout is missing. Unknown model identity remains unknown. There is no silent model fallback or automatic provider switch.
+Records contain the plan SHA256, the `agent` and model `family` that ran (`agent` is null when a plain seat was named), CLI version, requested model/effort, returned session UUID, usage when available and observed model keys when the provider returns them. For Codex, which reports no model, the runner also records `effective_model`, `effective_effort` and `effective_sandbox` when it can read them from Codex's session rollout under `$CODEX_HOME`. These are the settings the client applied, not a server confirmation, and are omitted when the rollout is missing. Unknown model identity remains unknown. There is no silent model fallback or automatic provider switch.
 
 ## Compatibility
 

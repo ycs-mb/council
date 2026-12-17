@@ -157,6 +157,20 @@ python skills/council/scripts/runner.py seats --host claude
 python skills/council/scripts/runner.py setup --host claude --default-guest gemini --build-connectors off
 ```
 
+**Named agents.** Any seat name in a command also takes a name from your roster in `~/.council/config.json`. An agent is a seat plus a model, effort, the roles it may take and a cost tier. Council compares model families, not seat names, so Opus reviewing for a Sonnet host counts as a second look, not an outside view.
+
+| Agent | Seat | Model | Roles | Cost |
+|---|---|---|---|---|
+| `opus` | claude | `opus` (effort high) | consult, build | premium |
+| `haiku` | claude | `haiku` | build | low |
+| `codex-fast` | codex | small GPT (your choice) | consult, build | free |
+| `agy-pro` | gemini | Gemini Pro | consult | free |
+
+```text
+python skills/council/scripts/runner.py setup --host claude --add-agent haiku --seat claude --model haiku --roles build --cost low
+python skills/council/scripts/runner.py agents
+```
+
 **Only one subscription?** It still works. When no other tool answers, the guest is a fresh copy of the tool you are already using: a new process with none of the conversation, held to the same limits as any guest. Every report says when that happened, because a copy is a second look and not an outside view; it shares the first one's blind spots.
 
 ## Controls
