@@ -356,9 +356,11 @@ class AskTests(unittest.TestCase):
         self.configure(agents={"oc-gpt": {"seat": "opencode", "model": "openrouter/openai/gpt-6"},
                                "oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"},
                                "oc-lie": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4",
-                                          "family": "kimi"}})
+                                          "family": "kimi"},
+                               "oc-odd": {"seat": "opencode", "model": "somevendor/x", "family": "kimi"}})
         for agent, host, family, same in (("oc-gpt", "codex", "codex", True), ("oc-gpt", "claude", "codex", False),
-                                          ("oc-glm", "codex", "glm", False), ("oc-lie", "codex", "kimi", False)):
+                                          ("oc-glm", "codex", "glm", False), ("oc-lie", "codex", "glm", False),      # a known vendor beats the roster's word
+                                          ("oc-odd", "codex", "kimi", False)):   # an unmapped one takes it
             with self.subTest(agent=agent, host=host):
                 code, result = self.invoke(agent, extra=["--host", host])
                 self.assert_answer(code, result)
