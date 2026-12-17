@@ -744,8 +744,7 @@ def work(a):
             if not isinstance(meta, dict) or meta.get("seat") not in ROUND or not isinstance(meta.get("rounds"), list):
                 raise Fail(f"{meta_path} is not a readable run record; start a new run folder")
             seat = meta["seat"]
-            if a.seat and (profile["seat"] != seat or (
-                    meta.get("agent") and profile["agent"] not in (None, meta["agent"]))):
+            if a.seat and (profile["seat"] != seat or profile["agent"] != meta.get("agent")):
                 raise Fail(f"{run_dir} belongs to seat '{seat}', not '{a.seat}'. Use a new run folder for a different agent.")
             if not meta.get("session_id"):
                 raise Fail(f"{run_dir} has no conversation to continue (its earlier round failed, returned no "
@@ -753,8 +752,6 @@ def work(a):
             for d in a.read:
                 if fwd(d) not in meta["read_dirs"]:
                     meta["read_dirs"].append(fwd(d))
-            if not profile and meta.get("agent") in plan_runner.roster.agents(CONFIG):
-                profile = plan_runner.roster.resolve(meta["agent"], CONFIG)     # its roles still apply
         else:
             seat = seat_new or seat_asked
             if not seat:
@@ -769,6 +766,7 @@ def work(a):
             meta = {"seat": seat, "host": a.host, "run_dir": str(run_dir), "cwd": fwd(cwd),
                     "read_dirs": [fwd(x) for x in a.read], "write_dirs": [], "session_id": None,
                     "agent": (profile or {}).get("agent"),
+                    "roles": list(profile["roles"]) if profile else list(plan_runner.roster.ROLES),
                     "family": profile["family"] if profile else plan_runner.roster.family_of(seat),
                     "model": a.model or (profile or {}).get("model") or d.get("model"),
                     "effort": a.effort or (profile or {}).get("effort") or d.get("effort"), "rounds": []}
@@ -776,9 +774,13 @@ def work(a):
         a.earlier_setup = meta.get("write_setup")
 
         unknown = [x for x in a.allow if x not in ALLOW[seat]]
-        roles = (profile or {}).get("roles") or ["consult", "build"]
+        # What the agent may do is fixed when the run starts. A name typed on a later round, or a
+        # roster edited since, never widens it. An old record with an agent but no roles fails closed.
+        roles = meta.get("roles")
+        if not isinstance(roles, list):
+            roles = ["consult"] if meta.get("agent") else list(plan_runner.roster.ROLES)
         if a.write and "build" not in roles:
-            raise Fail(f"agent '{meta.get('agent')}' is not allowed to build (roles: {', '.join(roles)}); "
+            raise Fail(f"agent '{meta.get('agent') or seat}' is not allowed to build (roles: {', '.join(roles)}); "
                        "pick an agent with the build role")
         if unknown:
             raise Fail(f"--allow {', '.join(unknown)} is not available for the {seat} seat "

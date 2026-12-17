@@ -225,6 +225,45 @@ class AskTests(unittest.TestCase):
         code, result = self.invoke("rev", extra=["--write", "auto"])
         self.assert_refused(code, result, "not allowed to build")
 
+    def consult_only_run(self):
+        self.configure(agents={"rev": {"seat": "codex", "roles": ["consult"]}})
+        code, first = self.invoke("rev")
+        self.assert_answer(code, first)
+        self.assertEqual(self.meta(first)["roles"], ["consult"])
+        return first["run_dir"]
+
+    def test_consult_only_agent_cannot_gain_write_by_naming_its_seat_or_an_alias(self):
+        run = self.consult_only_run()
+        for name in ("codex", "openai", "gpt"):
+            with self.subTest(name=name):
+                code, result = self.invoke(name, extra=("--run-dir", run, "--write", "auto"))
+                self.assert_refused(code, result, "belongs to")
+
+    def test_consult_only_agent_cannot_gain_write_after_it_leaves_the_roster(self):
+        run = self.consult_only_run()
+        for roster in ({}, {"rev": "corrupt"}):
+            with self.subTest(roster=roster):
+                self.configure(agents=roster)
+                code, result = self.invoke(extra=("--run-dir", run, "--write", "auto"))
+                self.assert_refused(code, result, "not allowed to build")
+
+    def test_old_run_record_of_an_unknown_agent_fails_closed(self):
+        run = self.consult_only_run()
+        meta_path = Path(run) / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        del meta["roles"]
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.configure(agents={})
+        code, result = self.invoke(extra=("--run-dir", run, "--write", "auto"))
+        self.assert_refused(code, result, "not allowed to build")
+
+    def test_a_continued_agent_run_still_reads_under_its_own_name_or_none(self):
+        run = self.consult_only_run()
+        for name in ("rev", None):
+            with self.subTest(name=name):
+                code, result = self.invoke(name, extra=("--run-dir", run))
+                self.assert_answer(code, result)
+
     def test_windows_claude_login_flag_is_only_for_a_fresh_claude_review(self):
         flag = "--windows-claude-login"
         with patch.object(ask.plan_runner, "windows_claude_env",
