@@ -37,6 +37,9 @@ if case == 'timeout':
 if case == 'exit':
     print('Authentication failed', file=sys.stderr)
     sys.exit(7)
+if case == 'exit_quota':
+    print('Error: rate limit exceeded for your plan', file=sys.stderr)
+    sys.exit(7)
 if case == 'empty':
     sys.exit(0)
 if case == 'mutate_plan':
@@ -141,6 +144,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((lines[0]["mode"], lines[0]["seat"], lines[0]["ok"]), ("review", record["provider"], True))
         self.assertEqual((lines[0]["agent"], lines[0]["family"]), (record["agent"], record["family"]))
         self.assertEqual(lines[0]["run_dir"], str(path.parent))
+
+    def test_a_failing_cli_is_checked_for_quota_on_stderr_but_stderr_is_not_logged(self):
+        code, record, path, _ = self.invoke("claude", case="exit_quota")
+        self.assertEqual(code, 1)
+        (line,) = [json.loads(x) for x in (self.home / "usage.jsonl").read_text().splitlines()]
+        self.assertEqual((line["ok"], line["quota_hit"]), (False, True))
+        self.assertNotIn("rate limit", line["error"])
+        self.assertNotIn("rate limit", json.dumps(line))
 
     def test_host_role_defaults_and_builder_override(self):
         self.assertEqual(runner.resolve_roles("claude")["reviewer"], "codex")
@@ -1149,6 +1160,37 @@ class AgentSetupTests(unittest.TestCase):
         self.assertEqual((pro["today"], pro["available"]), ({}, True))
         self.assertEqual(report["seats_today"]["codex"], {})        # the agent's calls are not the bare seat's
         self.assertEqual(set(report["seats_today"]), {"claude", "codex", "gemini"})
+
+    def configure_agents(self, **agents):
+        (Path(self.temp.name) / "config.json").write_text(json.dumps({"agents": agents}), encoding="utf-8")
+
+    def available(self):
+        report = json.loads(self.main("agents")[1])
+        return {n: a["available"] for n, a in report["agents"].items()}, report
+
+    def test_quota_is_per_account_for_codex_so_a_sibling_agent_is_unavailable_too(self):
+        self.configure_agents(**{"codex-fast": {"seat": "codex"}, "codex-deep": {"seat": "codex"},
+                                 "agy-pro": {"seat": "gemini"}})
+        runner.usage.record({"agent": "codex-fast", "seat": "codex", "ok": False, "error": "429 too many requests"})
+        got, report = self.available()
+        self.assertEqual(got, {"codex-fast": False, "codex-deep": False, "agy-pro": True})
+        self.assertEqual(report["seat_quota_hit"], {"claude": False, "codex": True, "gemini": False})
+
+    def test_a_quota_hit_on_the_bare_seat_makes_its_agents_unavailable(self):
+        self.configure_agents(**{"codex-fast": {"seat": "codex"}})
+        runner.usage.record({"agent": None, "seat": "codex", "ok": False, "error": "usage limit reached"})
+        self.assertEqual(self.available()[0], {"codex-fast": False})
+
+    def test_claude_limits_are_per_model_so_only_the_agents_own_hit_counts(self):
+        self.configure_agents(opus={"seat": "claude", "model": "opus"}, haiku={"seat": "claude", "model": "haiku"})
+        runner.usage.record({"agent": "opus", "seat": "claude", "ok": False, "error": "usage limit reached"})
+        self.assertEqual(self.available()[0], {"opus": False, "haiku": True})
+
+    def test_a_later_good_call_makes_the_agent_available_again(self):
+        self.configure_agents(**{"codex-fast": {"seat": "codex"}, "codex-deep": {"seat": "codex"}})
+        runner.usage.record({"agent": "codex-fast", "seat": "codex", "ok": False, "error": "429 too many requests"})
+        runner.usage.record({"agent": "codex-fast", "seat": "codex", "ok": True})
+        self.assertEqual(self.available()[0], {"codex-fast": True, "codex-deep": True})
 
     def test_a_bare_seat_call_with_a_quota_hit_shows_under_seats_today(self):
         runner.usage.record({"agent": None, "seat": "gemini", "ok": False, "error": "quota exceeded"})

@@ -67,6 +67,11 @@ if case == 'timeout':
     sys.exit(0)
 if case == 'empty':
     sys.exit(0)
+if case == 'echo_quota':      # a CLI that echoes the prompt on stderr, then fails with a quota error
+    sys.stderr.write('prompt: ' + json.loads(invocation.read_text(encoding='utf-8'))['brief'].strip() + '\n')
+    sys.stderr.write(('padding ' * 25) + '\n' + ('padding ' * 25) + '\n')
+    sys.stderr.write('HTTP 429 too many requests\n')
+    sys.exit(7)
 
 session = os.environ['FAKE_SESSION']
 if case == 'wrong_session':
@@ -228,6 +233,18 @@ class AskTests(unittest.TestCase):
         self.assertEqual(line["run_dir"], result["run_dir"])
         self.assertNotIn(ANSWER, json.dumps(line))
         self.assertNotIn(BRIEF.strip(), json.dumps(line))
+
+    def test_stderr_that_echoes_the_prompt_never_reaches_the_log(self):
+        secret = "PRIVATE-TASK-TEXT-8841"
+        brief = self.root / "secret brief.md"
+        brief.write_text(f"# Work order\n{secret}\n", encoding="utf-8")
+        code, result = self.invoke("codex", case="echo_quota", brief=brief)
+        self.assert_failure(code, result)
+        self.assertIn(secret, result["error"])            # the run's own record keeps it
+        (line,) = self.usage_lines()
+        self.assertNotIn(secret, json.dumps(line))
+        self.assertNotIn("stderr", line["error"])
+        self.assertTrue(line["quota_hit"])                # found in stderr, past the 300th character
 
     def test_a_failed_round_is_logged_with_its_quota_hit(self):
         code, result = self.invoke("codex", case="turn_failed")

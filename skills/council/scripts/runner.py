@@ -27,6 +27,8 @@ import usage  # noqa: E402
 
 PROVIDERS = tuple(roster.SEATS)
 GUEST_PREFERENCE = ("gemini", "codex", "claude")
+# Seats whose usage limit belongs to the account, not to one model.
+ACCOUNT_WIDE = ("codex", "gemini", "opencode", "copilot")
 # The Gemini family is reached through the Antigravity CLI, whose executable is `agy`.
 EXECUTABLE = {seat: info["exe"] for seat, info in roster.SEATS.items()}
 SEVERITIES = ("high", "medium", "low")
@@ -62,7 +64,7 @@ def save(path: Path, value) -> None:
 
 
 def council_home() -> Path:
-    return Path(os.environ.get("COUNCIL_HOME") or os.environ.get("JURY_HOME") or Path.home() / ".council")
+    return usage.council_home()
 
 
 def slug(s):
@@ -703,6 +705,7 @@ def run(args) -> int:
     if room:
         record["room"] = slug(room)
     save(run_dir / "result.json", record)
+    stderr_tail = ""
     try:
         save(run_dir / "schema.json", REVIEW_SCHEMA)
         instructions = (
@@ -769,6 +772,10 @@ def run(args) -> int:
                        child_env=provider_env(provider, prefix, config))
         record["exit_code"] = code
         if code:
+            try:    # read for a quota message only; stderr can echo the prompt, so it is never logged
+                stderr_tail = (run_dir / "stderr.txt").read_text(encoding="utf-8", errors="replace")[-2000:]
+            except OSError:
+                pass
             raise RunError(f"{provider} exited {code}; inspect stdout.txt and stderr.txt.")
         record.update(parse_result(provider, args.mode, run_dir,
                                    previous["session_id"] if previous else None))
@@ -788,8 +795,8 @@ def run(args) -> int:
     usage.record({"agent": record.get("agent"), "seat": record["provider"], "family": record.get("family"),
                   "model": record.get("requested_model"), "mode": record["mode"],
                   "ok": record["status"] == "completed", "seconds": record["elapsed_seconds"],
-                  "usage": record.get("usage"), "error": (record.get("error") or "")[:300] or None,
-                  "run_dir": str(run_dir)})
+                  "usage": record.get("usage"), "error": record.get("error"),
+                  "run_dir": str(run_dir)}, quota_text=f"{record.get('error') or ''} {stderr_tail}")
     if room:
         # Notes are for the host only. Never include them in the approval or a guest prompt.
         record["user_notes"] = take_notes(room) or None
@@ -1026,15 +1033,19 @@ def alias_clash(name: str, seat: str) -> str | None:
 def agents_report() -> dict:
     config = load_config()
     today = usage.summary()
+    # Quota is per account: a hit by any agent, or the bare seat, on the same seat counts for all of them.
+    # Claude limits are per model, so only the agent's own hit counts there.
+    seat_hit = {seat: any(v["seat"] == seat and v["quota_hit"] for v in today.values()) for seat in roster.SEATS}
     listed = {}
     for name in roster.agents(config):
         info = roster.resolve(name, config)
         info["today"] = today.get(name, {})
-        info["available"] = not info["today"].get("quota_hit")
+        shared = info["seat"] in ACCOUNT_WIDE and seat_hit[info["seat"]]
+        info["available"] = not (info["today"].get("quota_hit") or shared)   # a guess; the host may override
         listed[name] = info
     return {"config_path": str(council_home() / "config.json"),
             "seats": {s: {"name": i["name"], "family": i["family"]} for s, i in roster.SEATS.items()},
-            "agents": listed, "seats_today": {s: today.get(s, {}) for s in roster.SEATS},
+            "agents": listed, "seat_quota_hit": seat_hit, "seats_today": {s: today.get(s, {}) for s in roster.SEATS},
             "skipped": roster.check_agents(config)[1]}
 
 

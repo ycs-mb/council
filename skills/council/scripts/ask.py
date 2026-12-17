@@ -921,7 +921,8 @@ def work(a):
         usage.record({"agent": meta.get("agent"), "seat": seat, "family": meta.get("family"),
                       "model": entry["model"], "mode": entry["mode"], "ok": ok,
                       "seconds": entry["seconds"], "usage": entry["usage"],
-                      "error": (error or "")[:300] or None, "run_dir": str(run_dir)})
+                      "error": (error or "").split(" | stderr:")[0] or None, "run_dir": str(run_dir)},
+                     quota_text=error)       # the stderr tail can echo the prompt: read for quota, never logged
         write_meta(meta_path, meta)
     finally:
         (run_dir / "host.pid").unlink(missing_ok=True)
