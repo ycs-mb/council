@@ -23,6 +23,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import roster  # noqa: E402
+import usage  # noqa: E402
 
 PROVIDERS = tuple(roster.SEATS)
 GUEST_PREFERENCE = ("gemini", "codex", "claude")
@@ -784,6 +785,11 @@ def run(args) -> int:
         record.update(status="failed", error=str(exc))
     record["elapsed_seconds"] = round(time.time() - record["started_at"], 2)
     save(run_dir / "result.json", record)
+    usage.record({"agent": record.get("agent"), "seat": record["provider"], "family": record.get("family"),
+                  "model": record.get("requested_model"), "mode": record["mode"],
+                  "ok": record["status"] == "completed", "seconds": record["elapsed_seconds"],
+                  "usage": record.get("usage"), "error": (record.get("error") or "")[:300] or None,
+                  "run_dir": str(run_dir)})
     if room:
         # Notes are for the host only. Never include them in the approval or a guest prompt.
         record["user_notes"] = take_notes(room) or None

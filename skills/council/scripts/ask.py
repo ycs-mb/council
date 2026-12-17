@@ -60,6 +60,7 @@ WINDOWS = os.name == "nt"
 # saved choices and the Codex MCP listing. Reusing it keeps the two scripts from drifting apart.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as plan_runner  # noqa: E402
+import usage  # noqa: E402
 
 EXE = {seat: info["exe"] for seat, info in plan_runner.roster.SEATS.items()}
 
@@ -917,6 +918,10 @@ def work(a):
                  "tools_used": r.get("tools_used"), "note": r.get("note"), "verdict": verdict,
                  "answer": str(files["answer"]) if has_answer else None}
         meta["rounds"].append(entry)
+        usage.record({"agent": meta.get("agent"), "seat": seat, "family": meta.get("family"),
+                      "model": entry["model"], "mode": entry["mode"], "ok": ok,
+                      "seconds": entry["seconds"], "usage": entry["usage"],
+                      "error": (error or "")[:300] or None, "run_dir": str(run_dir)})
         write_meta(meta_path, meta)
     finally:
         (run_dir / "host.pid").unlink(missing_ok=True)

@@ -133,6 +133,15 @@ class RunnerTests(unittest.TestCase):
         path = next(iter(new)) if new else None
         return code, json.loads(path.read_text()) if path else None, path, error.getvalue()
 
+    def test_a_completed_review_is_logged(self):
+        code, record, path, _ = self.invoke("claude")
+        self.assertEqual(code, 0, record)
+        lines = [json.loads(x) for x in (self.home / "usage.jsonl").read_text().splitlines()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual((lines[0]["mode"], lines[0]["seat"], lines[0]["ok"]), ("review", record["provider"], True))
+        self.assertEqual((lines[0]["agent"], lines[0]["family"]), (record["agent"], record["family"]))
+        self.assertEqual(lines[0]["run_dir"], str(path.parent))
+
     def test_host_role_defaults_and_builder_override(self):
         self.assertEqual(runner.resolve_roles("claude")["reviewer"], "codex")
         self.assertEqual(runner.resolve_roles("codex")["reviewer"], "claude")

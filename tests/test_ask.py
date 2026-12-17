@@ -214,6 +214,27 @@ class AskTests(unittest.TestCase):
         self.assertEqual((result["seat"], result["agent"], result["family"]), ("codex", "codex-deep", "codex"))
         self.assertEqual(self.meta(result)["agent"], "codex-deep")
 
+    def usage_lines(self):
+        log = self.home / "usage.jsonl"
+        return [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+    def test_every_round_is_logged_without_the_brief(self):
+        self.configure(agents={"codex-deep": {"seat": "codex", "model": "gpt-6-astra"}})
+        code, result = self.invoke("codex-deep")
+        self.assert_answer(code, result)
+        (line,) = self.usage_lines()
+        self.assertEqual((line["seat"], line["agent"], line["family"], line["mode"], line["ok"]),
+                         ("codex", "codex-deep", "codex", "read", True))
+        self.assertEqual(line["run_dir"], result["run_dir"])
+        self.assertNotIn(ANSWER, json.dumps(line))
+        self.assertNotIn(BRIEF.strip(), json.dumps(line))
+
+    def test_a_failed_round_is_logged_with_its_quota_hit(self):
+        code, result = self.invoke("codex", case="turn_failed")
+        self.assert_failure(code, result)
+        (line,) = self.usage_lines()
+        self.assertEqual((line["seat"], line["ok"], line["quota_hit"]), ("codex", False, True))
+
     def test_same_family_is_by_family(self):
         self.configure(agents={"opus": {"seat": "claude", "model": "opus"}})
         code, result = self.invoke("opus", extra=["--host", "claude"])
