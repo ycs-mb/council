@@ -1,5 +1,6 @@
 """Git worktrees for delegated builds: one per build, outside the project, never committed by a guest."""
-from datetime import datetime
+from datetime import datetime, timedelta
+import json
 import os
 from pathlib import Path
 import re
@@ -84,7 +85,8 @@ def prune(repo, *, yes: bool) -> dict:
     """Remove council worktrees whose commits are all in the current HEAD and that have no
     uncommitted files. Without yes=True this only reports what it would remove."""
     repo = root_of(Path(repo))
-    targets = [w for w in listing(repo) if w["merged"] and not w["dirty"]]
+    # A fresh worktree is clean and merged too, so one a round is still writing in is skipped.
+    targets = [w for w in listing(repo) if w["merged"] and not w["dirty"] and not busy_writers(w["path"])]
     if not yes:
         return {"would_remove": [w["path"] for w in targets], "removed": []}
     removed = []
@@ -94,3 +96,38 @@ def prune(repo, *, yes: bool) -> dict:
             _git(repo, "branch", "-d", w["branch"])       # git refuses an unmerged branch; never -D
         removed.append(w["path"])
     return {"would_remove": [], "removed": removed}
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def busy_writers(folder, exclude=None) -> list[str]:
+    """Council runs from today or yesterday that are writing into this folder right now.
+
+    exclude is a run folder to leave out, so a follow-up round is not its own rival."""
+    target = Path(folder).resolve()
+    skip = Path(exclude).resolve() if exclude else None
+    days = [(datetime.now() - timedelta(days=d)).strftime("%Y%m%d") for d in (0, 1)]
+    busy = []
+    for day in days:
+        for meta_path in sorted((council_home() / "runs" / day).glob("*/meta.json")):
+            run = meta_path.parent
+            if skip and run.resolve() == skip:
+                continue
+            # ask.py writes host.pid for the life of a round (round.lock only holds "starting").
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                pid = int((run / "host.pid").read_text().strip())
+                dirs = [Path(d).resolve() for d in meta.get("write_dirs", [])]
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            if any(d == target or target in d.parents or d in target.parents for d in dirs) and _alive(pid):
+                busy.append(str(run))
+    return busy

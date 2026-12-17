@@ -1,6 +1,8 @@
 """Council worktrees on real temporary git repositories."""
 import importlib.util
+import json
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 import subprocess
 import sys
@@ -104,3 +106,31 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(worktrees.prune(self.repo, yes=True)["removed"], [])
         self.assertTrue(p.is_dir())
         self.assertIn(clean["branch"], git(self.repo, "branch"))
+
+    def make_run(self, name, write_dir, pid, days_ago=0):
+        day = (datetime.now() - timedelta(days=days_ago)).strftime("%Y%m%d")
+        run = self.home / "runs" / day / name
+        run.mkdir(parents=True)
+        (run / "meta.json").write_text(json.dumps({"write_dirs": [str(write_dir)]}), encoding="utf-8")
+        (run / "host.pid").write_text(str(pid), encoding="utf-8")
+        return run
+
+    def test_busy_writers_sees_a_live_round_on_the_same_tree(self):
+        run = self.make_run("r1", self.repo, os.getpid())
+        self.assertEqual(worktrees.busy_writers(self.repo), [str(run)])
+        self.assertEqual(worktrees.busy_writers(self.repo / "sub"), [str(run)])      # inside a writer's folder
+        self.assertEqual(worktrees.busy_writers(self.repo, exclude=run), [])          # a follow-up is not its own rival
+        self.assertEqual(worktrees.busy_writers(Path(self.temp.name) / "elsewhere"), [])
+
+    def test_busy_writers_ignores_dead_and_old_rounds(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        self.make_run("dead", self.repo, proc.pid)
+        self.make_run("old", self.repo, os.getpid(), days_ago=3)
+        self.assertEqual(worktrees.busy_writers(self.repo), [])
+
+    def test_prune_keeps_a_worktree_a_round_is_writing_in(self):
+        wt = worktrees.create(self.repo, agent="x", label="y")      # clean and merged, but a guest is working in it
+        self.make_run("r1", wt["path"], os.getpid())
+        self.assertEqual(worktrees.prune(self.repo, yes=True)["removed"], [])
+        self.assertTrue(Path(wt["path"]).is_dir())
