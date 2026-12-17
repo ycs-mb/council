@@ -21,11 +21,13 @@ import tempfile
 import time
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import roster  # noqa: E402
 
-PROVIDERS = ("claude", "codex", "gemini")
+PROVIDERS = tuple(roster.SEATS)
 GUEST_PREFERENCE = ("gemini", "codex", "claude")
 # The Gemini family is reached through the Antigravity CLI, whose executable is `agy`.
-EXECUTABLE = {"claude": "claude", "codex": "codex", "gemini": "agy"}
+EXECUTABLE = {seat: info["exe"] for seat, info in roster.SEATS.items()}
 SEVERITIES = ("high", "medium", "low")
 REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False,
@@ -185,6 +187,19 @@ def saved_guest(config: dict, host: str | None) -> str | None:
 def resolve_roles(host: str, reviewer: str | None = None, builder: str | None = None,
                   inspector: str | None = None, config: dict | None = None) -> dict:
     config = config or {}
+
+    def family(name: str) -> str:
+        try:
+            return roster.resolve(name, config)["family"]
+        except KeyError:
+            raise RunError(f"Unknown seat or agent '{name}'. `runner.py agents` lists them.") from None
+
+    def seat(name: str) -> str:
+        return roster.resolve(name, config)["seat"]
+
+    for named in (reviewer, builder, inspector):
+        if named:
+            family(named)
     seats = configured_seats(config, host)
     # One usable family can work in a separate session.
     same_family = saved_guest(config, host) == host
@@ -195,29 +210,30 @@ def resolve_roles(host: str, reviewer: str | None = None, builder: str | None = 
         reviewer = saved_guest(config, host) or next(iter(others), None)
         if not reviewer:
             raise RunError("No other provider is set up to review. Run setup, or name one with --reviewer.")
-    if reviewer == host and not same_family:
-        raise RunError("The plan reviewer must be another provider. Change the host to swap roles, or run "
+    if family(reviewer) == family(host) and not same_family:
+        raise RunError("The plan reviewer must be another model family. Change the host to swap roles, or run "
                        "setup with the host's own family as the default guest to use a fresh copy of it.")
     builder = builder or host
-    if builder == "gemini" and host != "gemini":
+    if seat(builder) == "gemini" and host != "gemini":
         raise RunError("Gemini cannot be a delegated builder through this runner. Let the host or another "
                        "provider build, or use the hand-off level (ask.py).")
     if not inspector:
         # Whoever built it never grades it. Prefer a family that neither planned nor reviewed,
         # then one that is not the host, then any other seat.
-        others = [p for p in seats if p != builder]
-        cold = [p for p in others if p not in (host, reviewer)]
-        inspector = next(iter(cold or [p for p in others if p != host] or others), None)
+        others = [p for p in seats if family(p) != family(builder)]
+        cold = [p for p in others if family(p) not in (family(host), family(reviewer))]
+        inspector = next(iter(cold or [p for p in others if family(p) != family(host)] or others), None)
         if not inspector and same_family:
             inspector = builder     # no other family at all: a fresh copy that saw none of the build
-    if not inspector or (inspector == builder and not same_family):
-        raise RunError("The inspector must be a different provider from the builder.")
+    if not inspector or (family(inspector) == family(builder) and not same_family):
+        raise RunError("The inspector must be a different model family from the builder.")
     roles = {"host": host, "planner": host, "reviewer": reviewer,
              "builder": builder, "inspector": inspector}
-    if reviewer == host or inspector == builder:
+    same = [role for role, hit in (("reviewer", family(reviewer) == family(host)),
+                                   ("inspector", family(inspector) == family(builder))) if hit]
+    if same:
         # Say it wherever the roles are shown: this is a second look, not an outside view.
-        roles["same_family"] = [role for role, same in (("reviewer", reviewer == host),
-                                                        ("inspector", inspector == builder)) if same]
+        roles["same_family"] = same
     return roles
 
 
@@ -605,27 +621,42 @@ def run(args) -> int:
         # The approval says who reviewed the plan, so the inspector can be a seat that did not.
         try:
             approved = json.loads(Path(args.approval).read_text(encoding="utf-8"))
-            reviewer = approved.get("provider") if approved.get("mode") == "review" else None
+            reviewer = (approved.get("agent") or approved.get("provider")) if approved.get("mode") == "review" else None
         except (OSError, ValueError, AttributeError):
             reviewer = None
-        reviewer = reviewer if reviewer in PROVIDERS and reviewer != args.host else None
+        try:
+            ok = reviewer and roster.resolve(reviewer, config)["family"] != roster.family_of(args.host)
+        except KeyError:
+            ok = False
+        reviewer = reviewer if ok else None
     roles = resolve_roles(args.host, reviewer=reviewer, builder=args.builder,
                           inspector=args.inspector, config=config)
-    provider = args.provider or (roles["builder"] if args.mode == "build" else
-                                 roles["inspector"] if args.mode == "inspect" else roles["reviewer"])
+    agent = args.provider or (roles["builder"] if args.mode == "build" else
+                              roles["inspector"] if args.mode == "inspect" else roles["reviewer"])
+    try:
+        profile = roster.resolve(agent, config)
+    except KeyError:
+        raise RunError(f"Unknown seat or agent '{agent}'. `runner.py agents` lists them.") from None
+    provider = profile["seat"]
+    args.model = args.model or profile["model"]
+    args.effort = args.effort or profile["effort"]
+    host_family = roster.family_of(args.host)
+    builder_family = roster.resolve(roles["builder"], config)["family"]
     same_family = saved_guest(config, args.host) == args.host
-    if args.mode == "review" and provider == args.host and not same_family:
-        raise RunError("Plan review must use the provider opposite the planner/host.")
-    if args.mode == "inspect" and provider == roles["builder"] and not same_family:
-        raise RunError("Inspection must use the provider opposite the builder.")
-    if args.mode == "build" and provider != roles["builder"]:
+    if args.mode == "review" and profile["family"] == host_family and not same_family:
+        raise RunError("Plan review must use another model family than the planner/host.")
+    if args.mode == "inspect" and profile["family"] == builder_family and not same_family:
+        raise RunError("Inspection must use another model family than the builder.")
+    if args.mode == "build" and agent != roles["builder"]:
         raise RunError("Build provider must match the builder. Use --builder to change both roles.")
+    if args.mode == "build" and "build" not in profile["roles"]:
+        raise RunError(f"Agent '{agent}' is not allowed to build (roles: {', '.join(profile['roles'])}).")
     if args.mode == "build" and provider == "gemini":
         raise RunError("Gemini cannot be a delegated builder through this runner. Let the host or "
                        "another provider build, or use the hand-off level (ask.py).")
     # Record the roles this call actually used, not only the defaults.
     if args.mode in ("review", "inspect"):
-        roles["reviewer" if args.mode == "review" else "inspector"] = provider
+        roles["reviewer" if args.mode == "review" else "inspector"] = agent
     if args.timeout is None:
         args.timeout = 1500 if provider == "gemini" else 600
     # Bind approval and the dispatched work order to the same captured bytes.
@@ -660,7 +691,8 @@ def run(args) -> int:
         raise RunError("Keep run artifacts outside the target checkout so they do not contaminate its diff.")
     root.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="claudex-", dir=root))
-    record = {"status": "running", "mode": args.mode, "provider": provider, "roles": roles,
+    record = {"status": "running", "mode": args.mode, "provider": provider,
+              "agent": profile["agent"], "family": profile["family"], "roles": roles,
               "repo": str(repo), "plan": str(plan), "plan_sha256": digest(plan_body),
               "requested_model": args.model, "requested_effort": args.effort,
               "build_connectors": connectors if args.mode == "build" else None,
@@ -940,21 +972,82 @@ def save_setup(args) -> dict:
     return config
 
 
+def save_agent(args) -> dict:
+    if args.add_agent and args.remove_agent:
+        raise RunError("setup: --add-agent and --remove-agent cannot be used together. Run them one at a time.")
+    mixed = [flag for flag, value in (("--default-guest", args.default_guest), ("--seats", args.seats),
+                                      ("--build-connectors", args.build_connectors),
+                                      ("--windows-claude-login", args.windows_claude_login)) if value is not None]
+    if mixed:
+        raise RunError(f"setup: {', '.join(mixed)} cannot be combined with --add-agent or --remove-agent, "
+                       "which change only the roster. Run them as separate setup calls.")
+    config = load_config(for_update=True)
+    try:
+        if args.remove_agent:
+            roster.remove_agent(config, args.remove_agent)
+        else:
+            entry = {"seat": args.seat, "model": args.model, "effort": args.effort, "family": args.family,
+                     "cost": args.cost, "max_credits": args.max_credits}
+            if args.roles:
+                entry["roles"] = [r.strip() for r in args.roles.split(",") if r.strip()]
+            if args.good_for:
+                entry["good_for"] = [g.strip() for g in args.good_for.split(",") if g.strip()]
+            roster.add_agent(config, args.add_agent, {k: v for k, v in entry.items() if v is not None})
+    except ValueError as exc:
+        raise RunError(str(exc)) from None
+    config.setdefault("version", 1)
+    save_config(config)
+    report = {"agents": {n: roster.resolve(n, config) for n in roster.agents(config)}}
+    if args.add_agent and (clash := alias_clash(args.add_agent, args.seat)):
+        report["warnings"] = [clash]
+        print(f"claudex-loop: warning: {clash}", file=sys.stderr)
+    return report
+
+
+def alias_clash(name: str, seat: str) -> str | None:
+    """ask.py tries a roster name before its aliases, so a clash is allowed, but worth saying."""
+    try:
+        import ask
+    except ImportError:
+        return None
+    other = ask.ALIASES.get(name)
+    if other and other != seat:
+        return (f"agent '{name}' is also an ask.py alias for the {other} seat; the agent wins, so "
+                f"`ask.py {name}` now means your {seat} agent, not {other}.")
+    return None
+
+
+def agents_report() -> dict:
+    config = load_config()
+    return {"config_path": str(council_home() / "config.json"),
+            "seats": {s: {"name": i["name"], "family": i["family"]} for s, i in roster.SEATS.items()},
+            "agents": {n: roster.resolve(n, config) for n in roster.agents(config)},
+            "skipped": roster.check_agents(config)[1]}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup"))
+    parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup", "agents"))
     parser.add_argument("--host", choices=PROVIDERS,
                         help="Actual host of the user conversation; do not infer from installed binaries.")
-    parser.add_argument("--builder", choices=PROVIDERS)
-    parser.add_argument("--reviewer", choices=PROVIDERS, help="Plan reviewer; default is the saved guest.")
-    parser.add_argument("--inspector", choices=PROVIDERS, help="Final inspector; never the builder.")
+    parser.add_argument("--builder", type=str.lower, help="Builder: a seat or an agent name.")
+    parser.add_argument("--reviewer", type=str.lower, help="Plan reviewer (a seat or an agent name); default is the saved guest.")
+    parser.add_argument("--inspector", type=str.lower, help="Final inspector (a seat or an agent name); never the builder.")
     parser.add_argument("--default-guest", choices=PROVIDERS, help="setup: the outside agent to use by default.")
     parser.add_argument("--windows-claude-login", choices=("auto", "on", "off"),
                         help="setup: native Claude Code can use an existing Windows login when signed out (auto by default).")
     parser.add_argument("--build-connectors", choices=("on", "off"),
                         help="setup: whether a guest that builds gets the user's MCP servers and connectors.")
     parser.add_argument("--seats", help="setup: comma-separated providers that take part (default: installed).")
-    parser.add_argument("--provider", choices=PROVIDERS)
+    parser.add_argument("--add-agent", type=str.lower, help="setup: add or replace a named agent in the roster.")
+    parser.add_argument("--remove-agent", type=str.lower, help="setup: remove a named agent from the roster.")
+    parser.add_argument("--seat", help="setup --add-agent: which CLI the agent runs on.")
+    parser.add_argument("--roles", help="setup --add-agent: comma-separated consult,build.")
+    parser.add_argument("--cost", choices=roster.COSTS, help="setup --add-agent: cost tier.")
+    parser.add_argument("--good-for", help="setup --add-agent: comma-separated task words.")
+    parser.add_argument("--family", help="setup --add-agent: override the family inferred from the model.")
+    parser.add_argument("--max-credits", type=int, help="setup --add-agent: per-call credit cap (copilot).")
+    parser.add_argument("--provider", type=str.lower, help="A seat or an agent name.")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--plan", default="PLAN.md")
     parser.add_argument("--model", help="Explicit model override; omitted means provider CLI default.")
@@ -982,11 +1075,17 @@ def main(argv=None) -> int:
         if args.mode == "seats":
             print(json.dumps(seats_report(args.host), indent=2))
             return 0
+        if args.mode == "agents":
+            print(json.dumps(agents_report(), indent=2))
+            return 0
         if not args.host:
             raise RunError("--host is required: the provider the user is actually talking to.")
         if (os.environ.get("COUNCIL_GUEST") or os.environ.get("JURY_GUEST")) and args.mode in ("review", "build", "inspect"):
             raise RunError("This agent was itself called as a Council guest, and a guest does not call "
                            "other agents. Do the task yourself.")
+        if args.mode == "setup" and (args.add_agent or args.remove_agent):
+            print(json.dumps(save_agent(args), indent=2))
+            return 0
         if args.mode == "setup":
             print(json.dumps(save_setup(args), indent=2))
             return 0

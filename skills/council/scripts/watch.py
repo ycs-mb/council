@@ -316,7 +316,7 @@ def reviewer_for(state, target):
     used = {state["host"], *state["seats"]}
     # An outside check never changes the original lineup.
     order = sorted(plan_runner.GUEST_PREFERENCE,
-                   key=lambda p: (p in used, NAMES[p] == target["speaker"]))
+                   key=lambda p: (p in used, NAMES.get(p, p.capitalize()) == target["speaker"]))
     for seat in order:
         if seat not in allowed:
             continue
@@ -378,7 +378,7 @@ def challenge_jobs(folder):
 
 def challenge_items(job):
     request = read_json(job / "request.json")
-    if not isinstance(request, dict) or request.get("seat") not in NAMES:
+    if not isinstance(request, dict) or not isinstance(request.get("seat"), str):
         return []
     result = read_json(job / "result.json") or {}
     at = mtime(job / "request.json")

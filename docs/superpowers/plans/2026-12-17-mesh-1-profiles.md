@@ -140,14 +140,14 @@ def family_of(seat: str, model: str | None = None) -> str:
     fixed = SEATS[seat]["family"]
     if fixed:
         return fixed
-    if not model:
-        return "unknown"
-    parts = [p.lstrip("~") for p in model.lower().split("/") if p]
-    if len(parts) > 1 and parts[0] in ROUTERS:
+    parts = [p for p in (x.lstrip("~") for x in (model or "").strip().lower().split("/")) if p]
+    if parts and parts[0] in ROUTERS:
         parts = parts[1:]
+    if not parts:
+        return "unknown"
     # "vendor/model" names the vendor; a bare "model-name" starts with it ("gpt-6", "claude-…").
     vendor = parts[0] if len(parts) > 1 else re.split(r"[-_.]", parts[0])[0]
-    return VENDOR_FAMILY.get(vendor, vendor)
+    return VENDOR_FAMILY.get(vendor, vendor) if vendor else "unknown"
 ```
 
 - [ ] **Step 4: Run test to verify it passes**
@@ -266,11 +266,21 @@ def validate_agent(name: str, entry) -> dict:
     if not isinstance(entry, dict) or entry.get("seat") not in SEATS:
         raise ValueError(f"agent '{name}': seat must be one of {', '.join(SEATS)}")
     clean = {"seat": entry["seat"]}
-    for key in ("model", "family"):
-        if entry.get(key) is not None:
-            if not isinstance(entry[key], str) or not entry[key].strip():
-                raise ValueError(f"agent '{name}': {key} must be a non-empty string")
-            clean[key] = entry[key].strip()
+    if entry.get("model") is not None:
+        model = entry["model"]
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(f"agent '{name}': model must be a non-empty string")
+        if model != model.strip() or model.startswith("-") or re.search(r"\s", model):
+            raise ValueError(f"agent '{name}': model must be one id with no spaces and no leading dash")
+        clean["model"] = model
+    if entry.get("family") is not None:
+        # Only a seat that runs many families may name one; a fixed-family seat cannot claim another.
+        if SEATS[entry["seat"]]["family"] is not None:
+            raise ValueError(f"agent '{name}': family can only be set on a seat that runs many families; "
+                             f"{entry['seat']} is always {SEATS[entry['seat']]['family']}")
+        if not isinstance(entry["family"], str) or not entry["family"].strip():
+            raise ValueError(f"agent '{name}': family must be a non-empty string")
+        clean["family"] = entry["family"].strip().lower()
     if entry.get("effort") is not None:
         if entry["effort"] not in EFFORTS:
             raise ValueError(f"agent '{name}': effort must be one of {', '.join(EFFORTS)}")
@@ -278,7 +288,7 @@ def validate_agent(name: str, entry) -> dict:
     roles = entry.get("roles", list(ROLES))
     if not isinstance(roles, list) or not roles or any(r not in ROLES for r in roles):
         raise ValueError(f"agent '{name}': roles must be a list of {', '.join(ROLES)}")
-    clean["roles"] = roles
+    clean["roles"] = list(dict.fromkeys(roles))
     if entry.get("cost") is not None:
         if entry["cost"] not in COSTS:
             raise ValueError(f"agent '{name}': cost must be one of {', '.join(COSTS)}")
@@ -286,9 +296,10 @@ def validate_agent(name: str, entry) -> dict:
     good_for = entry.get("good_for", [])
     if not isinstance(good_for, list) or any(not isinstance(g, str) or not g for g in good_for):
         raise ValueError(f"agent '{name}': good_for must be a list of words")
-    clean["good_for"] = good_for
+    clean["good_for"] = list(good_for)
     if entry.get("max_credits") is not None:
-        if not isinstance(entry["max_credits"], int) or entry["max_credits"] < 1:
+        if (not isinstance(entry["max_credits"], int) or isinstance(entry["max_credits"], bool)
+                or entry["max_credits"] < 1):
             raise ValueError(f"agent '{name}': max_credits must be a whole number of at least 1")
         clean["max_credits"] = entry["max_credits"]
     return clean
@@ -315,7 +326,7 @@ def resolve(name: str, config: dict) -> dict:
     if key in roster:
         e = roster[key]
         return {"agent": key, "seat": e["seat"], "model": e.get("model"), "effort": e.get("effort"),
-                "family": e.get("family") or family_of(e["seat"], e.get("model")),
+                "family": SEATS[e["seat"]]["family"] or e.get("family") or family_of(e["seat"], e.get("model")),
                 "roles": e["roles"], "cost": e.get("cost"), "good_for": e["good_for"],
                 "max_credits": e.get("max_credits")}
     if key in SEATS:
@@ -769,7 +780,7 @@ Parser: add `"agents"` to the `mode` choices and:
     parser.add_argument("--roles", help="setup --add-agent: comma-separated consult,build.")
     parser.add_argument("--cost", choices=roster.COSTS, help="setup --add-agent: cost tier.")
     parser.add_argument("--good-for", help="setup --add-agent: comma-separated task words.")
-    parser.add_argument("--family", help="setup --add-agent: override the family inferred from the model.")
+    parser.add_argument("--family", help="setup --add-agent: override the family inferred from the model (multi-family seats only).")
     parser.add_argument("--max-credits", type=int, help="setup --add-agent: per-call credit cap (copilot).")
 ```
 

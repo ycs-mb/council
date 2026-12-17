@@ -307,7 +307,7 @@ class RunnerTests(unittest.TestCase):
     def test_inspection_requires_other_provider_and_fresh_session(self):
         code, _, _, error = self.invoke(mode="inspect", extra=("--base", self.base, "--provider", "claude"))
         self.assertEqual(code, 1)
-        self.assertIn("opposite the builder", error)
+        self.assertIn("another model family than the builder", error)
         _, _, previous, _ = self.invoke()
         code, _, _, error = self.invoke(mode="inspect", extra=("--base", self.base, "--resume", str(previous)))
         self.assertEqual(code, 1)
@@ -516,6 +516,23 @@ class RunnerTests(unittest.TestCase):
     def argv_of(self, record):
         return json.loads((Path(record["artifacts"]) / "command.json").read_text(encoding="utf-8"))
 
+    def test_agent_name_launches_its_seat_with_its_model_and_effort(self):
+        self.configure(agents={"codex-deep": {"seat": "codex", "model": "gpt-6-astra", "effort": "high"}})
+        code, record, path, _ = self.invoke("claude", extra=("--reviewer", "codex-deep"))
+        self.assertEqual(code, 0)
+        argv = json.loads((path.parent / "command.json").read_text(encoding="utf-8"))
+        self.assertIn("gpt-6-astra", argv)                       # -m from the agent
+        self.assertIn('model_reasoning_effort="high"', argv)     # effort from the agent
+        self.assertEqual((record["provider"], record["agent"], record["family"]),
+                         ("codex", "codex-deep", "codex"))
+        self.assertEqual(record["requested_model"], "gpt-6-astra")
+
+    def test_same_family_agent_cannot_review_for_its_host(self):
+        self.configure(agents={"opus": {"seat": "claude", "model": "opus"}})
+        code, _, _, error = self.invoke("claude", extra=("--reviewer", "opus"))
+        self.assertEqual(code, 1)
+        self.assertIn("another model family", error)
+
     def test_nothing_saved_keeps_two_provider_roles(self):
         expected = {("claude", None): ("codex", "codex"), ("claude", "codex"): ("codex", "claude"),
                     ("codex", None): ("claude", "claude"), ("codex", "claude"): ("claude", "codex")}
@@ -630,6 +647,23 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(record["roles"]["inspector"], "gemini")
         _, record, _, _ = self.invoke(mode="inspect", extra=("--base", self.base))
         self.assertEqual(record["roles"]["inspector"], "codex")
+
+    def test_inspector_is_chosen_against_the_agent_that_reviewed(self):
+        self.configure(seats=["claude", "codex", "gemini"], agents={"cx": {"seat": "codex", "model": "gpt-x"}})
+        code, review, approval, _ = self.invoke(extra=("--reviewer", "cx"))
+        self.assertEqual((code, review["agent"], review["provider"]), (0, "cx", "codex"))
+        (self.repo / "new.py").write_text("print(1)\n")
+        code, record, _, _ = self.invoke(mode="inspect", extra=("--base", self.base, "--approval", str(approval)))
+        self.assertEqual(code, 0, record)
+        self.assertEqual((record["roles"]["reviewer"], record["roles"]["inspector"]), ("cx", "gemini"))
+
+    def test_a_consult_only_agent_cannot_be_the_builder(self):
+        self.configure(agents={"ro": {"seat": "codex", "roles": ["consult"]}})
+        code, record, _, error = self.invoke(mode="build", extra=(
+            "--builder", "ro", "--unreviewed-spec", "--proof", "python -m unittest"))
+        self.assertEqual((code, record), (1, None))
+        self.assertIn("not allowed to build", error)
+        self.assertFalse((self.repo / "built.py").exists())
 
     def test_a_guest_cannot_call_guests_and_children_are_marked(self):
         with patch.dict(os.environ, {"COUNCIL_GUEST": "1"}):
@@ -914,9 +948,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(roles["same_family"], ["reviewer", "inspector"])
 
     def test_same_family_is_only_allowed_when_the_user_saved_it(self):
-        with self.assertRaisesRegex(runner.RunError, "must be another provider"):
+        with self.assertRaisesRegex(runner.RunError, "must be another model family"):
             runner.resolve_roles("claude", "claude")
-        with self.assertRaisesRegex(runner.RunError, "different provider from the builder"):
+        with self.assertRaisesRegex(runner.RunError, "different model family from the builder"):
             runner.resolve_roles("claude", inspector="claude")
         three = {"seats": ["claude", "codex", "gemini"], "default_guest": {"claude": "claude"}}
         roles = runner.resolve_roles("claude", config=three)
@@ -1019,6 +1053,116 @@ class RunnerTests(unittest.TestCase):
         shim.write_text("@echo off")
         with self.assertRaises(runner.RunError):
             runner.cli_prefix("gemini", str(shim))
+
+
+class AgentRoleTests(unittest.TestCase):
+    CONFIG = {"seats": ["claude", "codex", "gemini"], "agents": {
+        "opus": {"seat": "claude", "model": "opus"},
+        "codex-fast": {"seat": "codex", "model": "gpt-6-luna"},
+        "agy-pro": {"seat": "gemini", "model": "gemini-pro"},
+    }}
+
+    def test_agent_names_are_accepted_for_every_role(self):
+        roles = runner.resolve_roles("claude", reviewer="agy-pro", builder="claude",
+                                     inspector="codex-fast", config=self.CONFIG)
+        self.assertEqual((roles["reviewer"], roles["builder"], roles["inspector"]),
+                         ("agy-pro", "claude", "codex-fast"))
+        self.assertNotIn("same_family", roles)
+
+    def test_same_family_agent_as_reviewer_is_refused_without_same_family_setup(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="opus", config=self.CONFIG)
+
+    def test_inspector_of_builders_family_is_refused(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="agy-pro", builder="codex-fast",
+                                 inspector="codex", config=self.CONFIG)
+
+    def test_unknown_name_is_a_runerror(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="ghost", config=self.CONFIG)
+
+    def test_an_agent_can_be_the_builder_and_the_inspector_avoids_its_family(self):
+        roles = runner.resolve_roles("claude", builder="codex-fast", config=self.CONFIG)
+        self.assertEqual((roles["builder"], roles["reviewer"], roles["inspector"]),
+                         ("codex-fast", "codex", "gemini"))
+        self.assertEqual(roles.get("same_family"), None)
+
+    def test_a_gemini_agent_is_not_a_delegated_builder(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", builder="agy-pro", config=self.CONFIG)
+
+
+class AgentSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        patcher = patch.dict(os.environ, {"COUNCIL_HOME": self.temp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = runner.main(list(argv))
+        self.stderr = err.getvalue()
+        return code, out.getvalue()
+
+    def test_add_list_remove(self):
+        code, _ = self.main("setup", "--host", "claude", "--add-agent", "oc-kimi", "--seat", "codex",
+                            "--model", "gpt-6-luna", "--roles", "consult,build", "--cost", "free",
+                            "--good-for", "tests,small-features")
+        self.assertEqual(code, 0)
+        code, out = self.main("agents")
+        listed = json.loads(out)
+        self.assertEqual(listed["agents"]["oc-kimi"]["model"], "gpt-6-luna")
+        self.assertEqual(listed["agents"]["oc-kimi"]["family"], "codex")
+        self.assertEqual(self.main("setup", "--host", "claude", "--remove-agent", "oc-kimi")[0], 0)
+        self.assertNotIn("oc-kimi", json.loads(self.main("agents")[1])["agents"])
+
+    def test_agents_lists_entries_that_were_skipped_with_the_error(self):
+        (Path(self.temp.name) / "config.json").write_text(json.dumps({"agents": {
+            "ok-one": {"seat": "codex"}, "broken": {"seat": "nope"}, "liar": {"seat": "claude", "family": "gemini"}}}),
+            encoding="utf-8")
+        report = json.loads(self.main("agents")[1])
+        self.assertEqual(list(report["agents"]), ["ok-one"])
+        self.assertIn("seat must be one of", report["skipped"]["broken"])
+        self.assertIn("family", report["skipped"]["liar"])
+
+    def test_names_are_lowercased(self):
+        self.assertEqual(self.main("setup", "--host", "claude", "--add-agent", "Opus-X", "--seat", "codex",
+                                   "--roles", "consult")[0], 0)
+        self.assertIn("opus-x", json.loads(self.main("agents")[1])["agents"])
+        self.assertEqual(self.main("setup", "--host", "claude", "--remove-agent", "OPUS-X")[0], 0)
+        self.assertEqual(json.loads(self.main("agents")[1])["agents"], {})
+
+    def test_setup_refuses_contradictory_or_mixed_agent_flags(self):
+        base = ("setup", "--host", "claude")
+        for extra in (("--add-agent", "a", "--seat", "codex", "--remove-agent", "a"),
+                      ("--add-agent", "a", "--seat", "codex", "--default-guest", "codex"),
+                      ("--remove-agent", "a", "--seats", "claude,codex"),
+                      ("--add-agent", "a", "--seat", "codex", "--build-connectors", "on"),
+                      ("--remove-agent", "a", "--windows-claude-login", "on")):
+            with self.subTest(extra=extra):
+                code, _ = self.main(*base, *extra)
+                self.assertEqual(code, 1)
+                self.assertIn("setup", self.stderr)
+        self.assertFalse((Path(self.temp.name) / "config.json").exists())
+
+    def test_an_agent_named_like_an_alias_for_another_seat_warns_but_is_saved(self):
+        code, out = self.main("setup", "--host", "claude", "--add-agent", "anthropic", "--seat", "codex")
+        self.assertEqual(code, 0)
+        self.assertIn("alias", self.stderr)
+        self.assertIn("anthropic", json.loads(out)["agents"])
+        self.assertIn("alias", " ".join(json.loads(out)["warnings"]))
+        code, out = self.main("setup", "--host", "claude", "--add-agent", "opus", "--seat", "claude")
+        self.assertEqual((code, self.stderr), (0, ""))
+        self.assertNotIn("warnings", json.loads(out))
+
+    def test_bad_agent_changes_nothing(self):
+        code, _ = self.main("setup", "--host", "claude", "--add-agent", "Bad Name", "--seat", "codex")
+        self.assertEqual(code, 1)
+        self.assertFalse((Path(self.temp.name) / "config.json").exists())
 
 
 if __name__ == "__main__":

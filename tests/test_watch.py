@@ -384,6 +384,22 @@ class ServerTests(WatchCase):
             working.clear()
             self.assertIsNone(route())
 
+    def test_a_seat_without_a_display_name_neither_crashes_routing_nor_vanishes(self):
+        with patch.object(watch.plan_runner, "probe_seat", return_value={"installed": True, "signed_in": True}), \
+             patch.object(watch.plan_runner, "load_config", return_value={"seats": ["opencode", "gemini"]}), \
+             patch.object(watch.plan_runner, "GUEST_PREFERENCE", ("opencode", "gemini")):
+            route = watch.reviewer_for({"host": "claude", "seats": []}, {"speaker": "Gemini"})
+        self.assertEqual(route, {"seat": "opencode", "fallback": False})
+        job = self.base / "job"
+        job.mkdir()
+        (job / "request.json").write_text(json.dumps(
+            {"seat": "opencode", "target": {"key": "k"}, "concern": "c", "fallback": False}), encoding="utf-8")
+        items = watch.challenge_items(job)
+        self.assertEqual([i["type"] for i in items], ["note", "turn"])
+        self.assertEqual(items[1]["seat"], "opencode")
+        (job / "request.json").write_text(json.dumps({"seat": 7}), encoding="utf-8")
+        self.assertEqual(watch.challenge_items(job), [])
+
     def test_windows_login_is_scoped_to_the_claude_probe_and_matching_invitation(self):
         with patch.object(watch, "WINDOWS_CLAUDE_LOGIN", True), \
              patch.object(watch.plan_runner, "load_config", return_value={}), \

@@ -49,6 +49,18 @@ Run the connection check again when the available accounts change. An explicit `
 
 **When a saved guest stops working** (signed out, plan lapsed), the round fails with the tool's own error. Tell the user in plain words which tool failed and why, and offer to run the check again or to use another seat. Never switch to a different guest silently.
 
+## Named agents
+
+An agent is a name in the user's roster (`~/.council/config.json`) that expands to a seat plus a model, an effort, the roles it may take (`consult`, `build`), a cost tier (`free`, `low`, `premium`, `scarce`) and `good_for` words. Anywhere a command takes a seat name, it also takes an agent name: `ask.py <agent>` and `runner.py --reviewer/--builder/--inspector/--provider <agent>`. The agent's model and effort apply unless `--model` or `--effort` is given.
+
+```
+python SCRIPTS/runner.py agents
+python SCRIPTS/runner.py setup --host <host> --add-agent <name> --seat <seat> --model <id> [--effort high] [--roles consult,build] [--cost free|low|premium|scarce] [--good-for tests,docs]
+python SCRIPTS/runner.py setup --host <host> --remove-agent <name>
+```
+
+Same family is judged by model family, not seat name. Opus reviewing for a Sonnet host is a second look, not an outside view. `runner.py` refuses a same-family reviewer or inspector unless the user saved a same-family guest. `ask.py` does not refuse; it reports `same_family: true` in its result, and you must say so to the user. A `consult`-only agent cannot be given `--write` or build, and a run keeps the roles it started with: naming another agent or seat on a continued run is refused. Only a seat that runs many families may set `--family` on an agent; Claude, Codex and Gemini agents always keep their seat's family.
+
 ## The four levels
 
 Start at the lowest level that does the job. Each level can turn into the next in the same conversation with the guest, with no new briefing.
