@@ -40,6 +40,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -47,13 +48,17 @@ ALIASES = {
     "codex": "codex", "gpt": "codex", "chatgpt": "codex", "openai": "codex", "sol": "codex",
     "gemini": "gemini", "agy": "gemini", "antigravity": "gemini", "google": "gemini", "neon": "gemini",
     "claude": "claude", "anthropic": "claude", "fable": "claude", "opus": "claude", "sonnet": "claude",
+    # qwen / deepseek / kimi are not aliased: they are roster agents (oc-qwen ...), and an alias
+    # would hide a missing agent.
+    "opencode": "opencode", "oc": "opencode", "copilot": "copilot", "gh-copilot": "copilot",
 }
-EXE = {"codex": "codex", "gemini": "agy", "claude": "claude"}
 # What --allow accepts, per seat. Anything else is refused rather than passed through.
 ALLOW = {
     "codex": set(),
     "gemini": {"images", "web", "shell", "project-writes"},
     "claude": {"shell"},
+    "opencode": set(),
+    "copilot": set(),
 }
 WINDOWS = os.name == "nt"
 
@@ -61,6 +66,9 @@ WINDOWS = os.name == "nt"
 # saved choices and the Codex MCP listing. Reusing it keeps the two scripts from drifting apart.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as plan_runner  # noqa: E402
+import seats_new  # noqa: E402
+
+EXE = {seat: info["exe"] for seat, info in plan_runner.roster.SEATS.items()}
 
 
 class Fail(Exception):
@@ -629,7 +637,69 @@ def claude_round(a, meta, n, files):
     return out
 
 
-ROUND = {"codex": codex_round, "gemini": gemini_round, "claude": claude_round}
+# ---------------------------------------------------------------- opencode
+def opencode_round(a, meta, n, files):
+    prefix = seat_command("opencode")
+    run_dir = Path(meta["run_dir"])
+    # Everything this conversation may read: the project, --read folders, earlier write folders and
+    # the run folder. The current write folder is handled by the build agent's own rules.
+    read_dirs = list(dict.fromkeys([meta["cwd"]] + meta.get("read_dirs", []) + meta.get("write_dirs", [])
+                                   + [fwd(run_dir)]))
+    cwd = fwd(a.write) if a.write else meta["cwd"]
+    if a.write:
+        # OpenCode's edit rules match the path asked for, not where a symlink leads.
+        escapes = seats_new.escaping_symlinks(fwd(a.write))
+        if escapes:
+            raise Fail(f"the write folder has symlinks that lead outside it ({', '.join(escapes[:5])}); "
+                       "an OpenCode builder could write through them. Remove them or use another folder.")
+    config_path = run_dir / f"r{n}-opencode.json"
+    config_path.write_text(json.dumps(seats_new.opencode_config(read_dirs, a.write and fwd(a.write), workdir=cwd),
+                                      indent=1), encoding="utf-8")
+    model = a.model or meta.get("model")
+    cmd = prefix + seats_new.opencode_args(model=model, agent="council-build" if a.write else "council-review",
+                                           brief=fwd(files["brief"]), session=meta.get("session_id"))
+    env = {**os.environ, **seats_new.opencode_env(config_path)}
+    # No stdin: the brief is attached with --file, and a piped brief would be added to the prompt twice.
+    code, problem, secs = run(cmd, cwd, None, files["events"], files["stderr"], a.timeout, child_env=env)
+    got = seats_new.parse_opencode(files["events"].read_text(encoding="utf-8", errors="replace"))
+    if got["text"].strip():
+        files["answer"].write_text(got["text"], encoding="utf-8")       # kept as partial_answer on failure
+    out = {"code": code, "problem": problem or got["error"], "seconds": secs,
+           "session_id": got["session_id"], "model": got["model"] or model, "effort": None,
+           "requested_model": model, "model_source": "reported by opencode" if got["model"] else "requested",
+           "usage": got["usage"], "tools_used": got["tools_used"]}
+    if got["refused_tool_calls"]:
+        out["warning"] = f"{got['refused_tool_calls']} tool call(s) were refused by the round's permissions"
+    if a.write:
+        out["writable_area"] = fwd(a.write)
+    return out
+
+
+# ---------------------------------------------------------------- copilot
+def copilot_round(a, meta, n, files):
+    """Consult only. A new conversation takes a UUID chosen here; the same --session-id resumes it."""
+    prefix = seat_command("copilot")
+    model = a.model or meta.get("model")
+    cmd = prefix + seats_new.copilot_args(
+        model=model, brief=fwd(files["brief"]), run_dir=fwd(meta["run_dir"]), repo=meta["cwd"],
+        read_dirs=list(dict.fromkeys(meta.get("read_dirs", []) + meta.get("write_dirs", []))),
+        session=meta.get("session_id") or str(uuid.uuid4()), max_credits=meta.get("max_credits"))
+    env = {**os.environ, **seats_new.COPILOT_ENV}
+    code, problem, secs = run(cmd, meta["cwd"], None, files["events"], files["stderr"], a.timeout, child_env=env)
+    got = seats_new.parse_copilot(files["events"].read_text(encoding="utf-8", errors="replace"))
+    if got["text"].strip():
+        files["answer"].write_text(got["text"], encoding="utf-8")       # kept as partial_answer on failure
+    out = {"code": code, "problem": problem or got["error"], "seconds": secs,
+           "session_id": got["session_id"], "model": got["model"] or model, "effort": None,
+           "requested_model": model, "model_source": "reported by copilot" if got["model"] else "requested",
+           "usage": got["usage"], "tools_used": got["tools_used"]}
+    if got["refused_tool_calls"]:
+        out["warning"] = f"{got['refused_tool_calls']} tool call(s) were refused by the round's permissions"
+    return out
+
+
+ROUND = {"codex": codex_round, "gemini": gemini_round, "claude": claude_round, "opencode": opencode_round,
+         "copilot": copilot_round}
 
 
 # ---------------------------------------------------------------- main
@@ -684,6 +754,14 @@ def say(a):
     return {"ok": True, "room": slug(room), "message": str(folder / name), "user_notes": take_notes(room) or None}
 
 
+def guest_family(profile, seat, model):
+    """Who trained the model this run will use. Fixed for single-family seats. On a multi-family seat
+    (opencode, copilot) it follows the model actually asked for, so `--model openai/...` on a GLM agent
+    makes it a codex-family guest, unless the model's vendor is not one we know and the user's roster entry names a family."""
+    entry = plan_runner.roster.agents(CONFIG).get((profile or {}).get("agent") or "") or {}
+    return plan_runner.roster.agent_family(seat, model, entry.get("family"))
+
+
 def work(a):
     brief_src = Path(a.brief)
     if not brief_src.is_file() or not brief_src.read_text(encoding="utf-8", errors="replace").strip():
@@ -692,13 +770,21 @@ def work(a):
         if not Path(d).is_dir():
             raise Fail(f"--read is not a folder: {d}")
     defaults = CONFIG.get("models") if isinstance(CONFIG.get("models"), dict) else {}
-    if a.seat and a.seat.lower() not in ALIASES:
-        raise Fail(f"unknown seat '{a.seat}'; name one of: codex, gemini, claude")
+    profile = None
+    if a.seat:
+        name = a.seat.lower()
+        try:
+            profile = plan_runner.roster.resolve(name, CONFIG)
+        except KeyError:
+            if name not in ALIASES:
+                raise Fail(f"unknown seat or agent '{a.seat}'; name one of: "
+                           + ", ".join(plan_runner.roster.names(CONFIG)))
+            profile = plan_runner.roster.resolve(ALIASES[name], CONFIG)
     if a.own and a.locked:
         raise Fail("--own and --locked are opposites; pass one")
     # A named or verified guest wins. A direct first Ask can discover a guest
     # from local sign-in checks without calling every model or changing preferences.
-    seat_asked = ALIASES.get((a.seat or "").lower()) or plan_runner.saved_guest(CONFIG, a.host)
+    seat_asked = (profile or {}).get("seat") or plan_runner.saved_guest(CONFIG, a.host)
     choices = CONFIG.get("default_guest")
     pinned = isinstance(choices, dict) and a.host in choices
     if (not seat_asked and a.host and not pinned and not CONFIG.get("checked") and not a.standalone
@@ -720,7 +806,7 @@ def work(a):
                        "`runner.py seats` shows what is installed and saved")
         now = datetime.now()
         run_dir = (council_home() / "runs" / now.strftime("%Y%m%d") /
-                   f"{now.strftime('%H%M%S')}-{seat_new}-{slug(a.label or brief_src.stem)}-{secrets.token_hex(2)}")
+                   f"{now.strftime('%H%M%S')}-{(profile or {}).get('agent') or seat_new}-{slug(a.label or brief_src.stem)}-{secrets.token_hex(2)}")
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # One round at a time per conversation. The lock is taken before the record is read, so two
@@ -735,7 +821,7 @@ def work(a):
             if not isinstance(meta, dict) or meta.get("seat") not in ROUND or not isinstance(meta.get("rounds"), list):
                 raise Fail(f"{meta_path} is not a readable run record; start a new run folder")
             seat = meta["seat"]
-            if a.seat and ALIASES.get(a.seat.lower()) != seat:
+            if a.seat and (profile["seat"] != seat or profile["agent"] != meta.get("agent")):
                 raise Fail(f"{run_dir} belongs to seat '{seat}', not '{a.seat}'. Use a new run folder for a different agent.")
             if not meta.get("session_id"):
                 raise Fail(f"{run_dir} has no conversation to continue (its earlier round failed, returned no "
@@ -743,6 +829,9 @@ def work(a):
             for d in a.read:
                 if fwd(d) not in meta["read_dirs"]:
                     meta["read_dirs"].append(fwd(d))
+            if a.model and guest_family(profile, seat, a.model) != meta.get("family"):
+                raise Fail(f"{run_dir} is a {meta.get('family')} conversation, and --model {a.model} would make it "
+                           f"another family. Use a new run folder for a different model family.")
         else:
             seat = seat_new or seat_asked
             if not seat:
@@ -754,13 +843,28 @@ def work(a):
             if not cwd.is_dir():
                 raise Fail(f"--cwd is not a folder: {cwd}")
             d = defaults.get(seat) if isinstance(defaults.get(seat), dict) else {}
+            model = a.model or (profile or {}).get("model") or d.get("model")
             meta = {"seat": seat, "host": a.host, "run_dir": str(run_dir), "cwd": fwd(cwd),
                     "read_dirs": [fwd(x) for x in a.read], "write_dirs": [], "session_id": None,
-                    "model": a.model or d.get("model"), "effort": a.effort or d.get("effort"), "rounds": []}
+                    "agent": (profile or {}).get("agent"), "max_credits": (profile or {}).get("max_credits"),
+                    "roles": list(profile["roles"]) if profile else list(plan_runner.roster.ROLES),
+                    "family": guest_family(profile, seat, model),
+                    "model": model,
+                    "effort": a.effort or (profile or {}).get("effort") or d.get("effort"), "rounds": []}
         meta.setdefault("write_dirs", [])
         a.earlier_setup = meta.get("write_setup")
 
         unknown = [x for x in a.allow if x not in ALLOW[seat]]
+        # What the agent may do is fixed when the run starts. A name typed on a later round, or a
+        # roster edited since, never widens it. An old record with an agent but no roles fails closed.
+        roles = meta.get("roles")
+        if not isinstance(roles, list):
+            roles = ["consult"] if meta.get("agent") else list(plan_runner.roster.ROLES)
+        if a.write and "build" not in roles:
+            raise Fail(f"agent '{meta.get('agent') or seat}' is not allowed to build (roles: {', '.join(roles)}); "
+                       "pick an agent with the build role")
+        if seat == "copilot" and a.write:
+            raise Fail("the copilot seat only gives opinions; it never writes. Pick a build agent.")
         if unknown:
             raise Fail(f"--allow {', '.join(unknown)} is not available for the {seat} seat "
                        f"(it accepts: {', '.join(sorted(ALLOW[seat])) or 'nothing'})")
@@ -905,9 +1009,11 @@ def work(a):
             except Exception:
                 pass
 
-    return {"ok": ok, "seat": seat, "round": n, "run_dir": str(run_dir),
+    return {"ok": ok, "seat": seat, "agent": meta.get("agent"), "family": meta.get("family"),
+            "round": n, "run_dir": str(run_dir),
             # True when the guest is the host's own family: a second look, not an outside view.
-            "same_family": bool(meta.get("host")) and meta.get("host") == seat,
+            "same_family": bool(meta.get("host")) and
+                           plan_runner.roster.family_of(meta["host"]) == meta.get("family", seat),
             "answer": entry["answer"] if ok else None,
             "partial_answer": entry["answer"] if (not ok and has_answer) else None,
             "verdict": verdict, "can_continue": bool(meta.get("session_id")) and not keep_lock,
@@ -921,7 +1027,7 @@ def work(a):
             "room": meta["room"], "user_notes": None if a.standalone else (take_notes(meta["room"]) or None)}
 
 
-NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Antigravity (Gemini)"}
+NAMES = {seat: info["name"] for seat, info in plan_runner.roster.SEATS.items()}
 
 
 def check(a, parse):
@@ -949,8 +1055,10 @@ def check(a, parse):
         except Exception as e:
             found[seat] = {"works": False, "error": f"{type(e).__name__}: {e}"}
 
+    # Only the three seats that can host. OpenCode and Copilot are never test-called automatically:
+    # a Copilot request is a counted premium request, and an OpenCode agent needs a model named.
     threads = [threading.Thread(target=one, args=(seat,)) for seat, info in before.items()
-               if info["installed"] and info["signed_in"] is not False]
+               if seat in plan_runner.HOSTS and info["installed"] and info["signed_in"] is not False]
     for t in threads:
         t.start()
     for t in threads:
@@ -969,7 +1077,7 @@ def check(a, parse):
 
     report = plan_runner.seats_report(a.host)
     summary = []
-    for seat in plan_runner.PROVIDERS:
+    for seat in plan_runner.HOSTS:
         info, result = report["seats"][seat], found.get(seat)
         if not info["installed"]:
             line = "not installed"
@@ -989,7 +1097,7 @@ def check(a, parse):
 def main(argv=None):
     global CONFIG
     ap = argparse.ArgumentParser(description="Send one brief to one outside agent (codex, gemini, claude).")
-    ap.add_argument("seat", nargs="?", help="codex | gemini | claude (or an alias). Leave out when continuing a run folder.")
+    ap.add_argument("seat", nargs="?", help="codex | gemini | claude, an alias, or an agent name from the roster. Leave out when continuing a run folder.")
     ap.add_argument("--brief", help="file holding the whole message for this round")
     ap.add_argument("--room", help="name of the task this conversation belongs to. Conversations with the same room "
                                    "show as one chat in the live viewer (watch.py). Default: a room of its own.")

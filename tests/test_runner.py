@@ -28,7 +28,7 @@ if '--version' in sys.argv:
 if sys.argv[1:3] == ['mcp', 'list']:
     print(os.environ.get('FAKE_MCP', '[]'))
     sys.exit(0)
-if sys.argv[1:] in (['models'], ['login', 'status'], ['auth', 'status']):
+if sys.argv[1:] in (['models'], ['login', 'status'], ['auth', 'status'], ['auth', 'list']):
     sys.exit(int(os.environ.get('FAKE_SIGNED_OUT', '0')))
 prompt = sys.stdin.read()
 case = os.environ.get('FAKE_CASE', 'ok')
@@ -60,7 +60,44 @@ if case == 'malformed':
     review = {'verdict':'APPROVED'}
 if case == 'arrow':
     review['summary'] = 'Sound ' + chr(0x2192) + ' ok'
-if '--disable-slash-commands' in sys.argv:  # Antigravity (agy): stream-json events, prompt in a file
+def reply_text():
+    """What an OpenCode or Copilot guest says: prose around the review object, as models do."""
+    mark = pathlib.Path(os.environ.get('FAKE_MARK', '/nonexistent-mark'))
+    bad = case == 'always_bad' or (case == 'bad_then_good' and not mark.exists())
+    if case == 'bad_then_good':
+        mark.write_text('seen')
+    if bad:
+        return 'I looked at the plan and it seems fine. {not json}'
+    return 'Here is my review.\n```json\n' + json.dumps(review) + '\n```\n'
+if sys.argv[1:2] == ['run']:  # OpenCode: one JSON event per line, session id on every event
+    sid = sys.argv[sys.argv.index('--session') + 1] if '--session' in sys.argv else 'ses_fake1234567890'
+    if case == 'wrong_session':
+        sid = 'ses_other'
+    if case == 'turn_failed':
+        print(json.dumps({'type':'error','sessionID':sid,'error':{'type':'x','message':'quota exhausted'}}))
+        sys.exit(1)
+    pathlib.Path(os.environ.get('FAKE_RECORD', os.devnull)).write_text(json.dumps(
+        {'argv': sys.argv[1:], 'config': os.environ.get('OPENCODE_CONFIG'), 'cwd': os.getcwd()}))
+    print(json.dumps({'type':'step_start','sessionID':sid,'part':{}}))
+    if case != 'incomplete':
+        print(json.dumps({'type':'text','sessionID':sid,'part':{'type':'text','text':reply_text()}}))
+    print(json.dumps({'type':'step_finish','sessionID':sid,'part':{'reason':'stop','tokens':{'input':10,'output':5}}}))
+elif '--no-ask-user' in sys.argv:  # Copilot: JSONL events, the session id we passed is echoed
+    sid = sys.argv[sys.argv.index('--session-id') + 1]
+    if case == 'wrong_session':
+        sid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    pathlib.Path(os.environ.get('FAKE_RECORD', os.devnull)).write_text(json.dumps(
+        {'argv': sys.argv[1:], 'spawn': os.environ.get('COPILOT_ALLOW_PROCESS_SPAWN'), 'cwd': os.getcwd()}))
+    print(json.dumps({'type':'session.start','data':{'sessionId':sid}}))
+    if case == 'turn_failed':
+        print(json.dumps({'type':'session.error','data':{'message':'quota exhausted'}}))
+        print(json.dumps({'type':'result','sessionId':sid,'exitCode':1,'usage':{'premiumRequests':0}}))
+        sys.exit(1)
+    if case != 'incomplete':
+        print(json.dumps({'type':'assistant.message','data':{'content':reply_text(),'model':os.environ.get('FAKE_COPILOT_MODEL','copilot-test'),
+                                                             'phase':'final_answer'}}))
+    print(json.dumps({'type':'result','sessionId':sid,'exitCode':0,'usage':{'premiumRequests':1}}))
+elif '--disable-slash-commands' in sys.argv:  # Antigravity (agy): stream-json events, prompt in a file
     print('agy: starting up')
     print(json.dumps({'event':'init','conversation_id':session,'init':{'model':'gemini-test'}}))
     print(json.dumps({'event':'step_update','step_update':{'state':'ACTIVE','tool_name':'read_file'}}))
@@ -307,7 +344,7 @@ class RunnerTests(unittest.TestCase):
     def test_inspection_requires_other_provider_and_fresh_session(self):
         code, _, _, error = self.invoke(mode="inspect", extra=("--base", self.base, "--provider", "claude"))
         self.assertEqual(code, 1)
-        self.assertIn("opposite the builder", error)
+        self.assertIn("another model family than the builder", error)
         _, _, previous, _ = self.invoke()
         code, _, _, error = self.invoke(mode="inspect", extra=("--base", self.base, "--resume", str(previous)))
         self.assertEqual(code, 1)
@@ -516,6 +553,23 @@ class RunnerTests(unittest.TestCase):
     def argv_of(self, record):
         return json.loads((Path(record["artifacts"]) / "command.json").read_text(encoding="utf-8"))
 
+    def test_agent_name_launches_its_seat_with_its_model_and_effort(self):
+        self.configure(agents={"codex-deep": {"seat": "codex", "model": "gpt-6-astra", "effort": "high"}})
+        code, record, path, _ = self.invoke("claude", extra=("--reviewer", "codex-deep"))
+        self.assertEqual(code, 0)
+        argv = json.loads((path.parent / "command.json").read_text(encoding="utf-8"))
+        self.assertIn("gpt-6-astra", argv)                       # -m from the agent
+        self.assertIn('model_reasoning_effort="high"', argv)     # effort from the agent
+        self.assertEqual((record["provider"], record["agent"], record["family"]),
+                         ("codex", "codex-deep", "codex"))
+        self.assertEqual(record["requested_model"], "gpt-6-astra")
+
+    def test_same_family_agent_cannot_review_for_its_host(self):
+        self.configure(agents={"opus": {"seat": "claude", "model": "opus"}})
+        code, _, _, error = self.invoke("claude", extra=("--reviewer", "opus"))
+        self.assertEqual(code, 1)
+        self.assertIn("another model family", error)
+
     def test_nothing_saved_keeps_two_provider_roles(self):
         expected = {("claude", None): ("codex", "codex"), ("claude", "codex"): ("codex", "claude"),
                     ("codex", None): ("claude", "claude"), ("codex", "claude"): ("claude", "codex")}
@@ -630,6 +684,206 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(record["roles"]["inspector"], "gemini")
         _, record, _, _ = self.invoke(mode="inspect", extra=("--base", self.base))
         self.assertEqual(record["roles"]["inspector"], "codex")
+
+    def test_inspector_is_chosen_against_the_agent_that_reviewed(self):
+        self.configure(seats=["claude", "codex", "gemini"], agents={"cx": {"seat": "codex", "model": "gpt-x"}})
+        code, review, approval, _ = self.invoke(extra=("--reviewer", "cx"))
+        self.assertEqual((code, review["agent"], review["provider"]), (0, "cx", "codex"))
+        (self.repo / "new.py").write_text("print(1)\n")
+        code, record, _, _ = self.invoke(mode="inspect", extra=("--base", self.base, "--approval", str(approval)))
+        self.assertEqual(code, 0, record)
+        self.assertEqual((record["roles"]["reviewer"], record["roles"]["inspector"]), ("cx", "gemini"))
+
+    def new_seat_agents(self):
+        self.configure(seats=["claude", "codex", "gemini"], agents={
+            "oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4", "roles": ["consult"]},
+            "oc-coder": {"seat": "opencode", "model": "openrouter/moonshotai/kimi-k2.7-code", "roles": ["build"]},
+            "cp-kimi": {"seat": "copilot", "family": "kimi", "model": "kimi-pro", "roles": ["consult"], "max_credits": 40},
+            "cp-std": {"seat": "copilot", "family": "kimi", "roles": ["consult"]}})   # no model: refused
+        self.record = self.root / "fake-record.json"
+
+    def invoke_new(self, reviewer, case="ok", extra=(), mode="review"):
+        env = {"FAKE_RECORD": str(self.record), "FAKE_MARK": str(self.root / "fake-mark")}
+        with patch.dict(os.environ, env):
+            return self.invoke(mode=mode, case=case, extra=("--reviewer", reviewer, *extra))
+
+    def test_an_opencode_agent_reviews_with_its_own_family_and_a_locked_config(self):
+        self.new_seat_agents()
+        code, record, path, error = self.invoke_new("oc-glm")
+        self.assertEqual((code, record["status"]), (0, "completed"), (record, error))
+        self.assertEqual((record["provider"], record["agent"], record["family"]), ("opencode", "oc-glm", "glm"))
+        self.assertEqual(record["response"]["verdict"], "APPROVED")
+        self.assertEqual(record["session_id"], "ses_fake1234567890")
+        self.assertEqual(record["usage"], {"input": 10, "output": 5})
+        argv = self.argv_of(record)
+        self.assertEqual(argv[argv.index("--agent") + 1], "council-review")
+        self.assertEqual(argv[argv.index("-m") + 1], "openrouter/z-ai/glm-5.4")
+        self.assertNotIn("--auto", argv)
+        run_dir = path.parent
+        cfg = json.loads((run_dir / "opencode.json").read_text(encoding="utf-8"))
+        self.assertNotIn("council-build", cfg["agents"])
+        self.assertEqual(json.loads(self.record.read_text())["config"], str(run_dir / "opencode.json"))
+        self.assertIn("exactly these keys", (run_dir / "prompt.txt").read_text(encoding="utf-8"))
+
+    def test_a_copilot_agent_reviews_read_only_with_the_session_it_was_given(self):
+        self.new_seat_agents()
+        code, record, path, error = self.invoke_new("cp-kimi")
+        self.assertEqual((code, record["status"]), (0, "completed"), (record, error))
+        self.assertEqual((record["provider"], record["family"]), ("copilot", "kimi"))
+        seen = json.loads(self.record.read_text())
+        self.assertEqual(seen["spawn"], "0")
+        argv = seen["argv"]
+        self.assertEqual(sorted(argv[i + 1] for i, x in enumerate(argv) if x == "--deny-tool"),
+                         ["memory", "read(.env)", "read(.env.*)", "shell", "url", "write"])
+        self.assertEqual(argv[argv.index("--max-ai-credits") + 1], "40")
+        self.assertEqual(argv[argv.index("--model") + 1], "kimi-pro")
+        self.assertEqual(record["session_id"], argv[argv.index("--session-id") + 1])
+        self.assertEqual(seen["cwd"], str(self.repo))
+
+    def test_a_model_override_cannot_launder_a_same_family_reviewer(self):
+        self.new_seat_agents()
+        for extra in (("--model", "openrouter/anthropic/claude-x"), ("--model", "claude-sonnet-5-5")):
+            with self.subTest(extra=extra), patch.object(runner, "execute", wraps=runner.execute) as launch:
+                code, record, _, error = self.invoke_new("oc-glm", extra=extra)
+                self.assertEqual((code, record), (1, None))
+                self.assertIn("another model family", error)
+                launch.assert_not_called()
+        # the same override with a model from a different family than the host is fine
+        code, record, _, error = self.invoke_new("oc-glm", extra=("--model", "openrouter/z-ai/glm-5.3"))
+        self.assertEqual((code, record["family"]), (0, "glm"), error)
+
+    def test_a_model_override_cannot_launder_an_inspector_of_the_builders_family(self):
+        self.new_seat_agents()
+        (self.repo / "new.py").write_text("print(1)\n")
+        with patch.object(runner, "execute", wraps=runner.execute) as launch:
+            env = {"FAKE_RECORD": str(self.record), "FAKE_MARK": str(self.root / "fake-mark")}
+            with patch.dict(os.environ, env):
+                code, record, _, error = self.invoke(mode="inspect", extra=(
+                    "--inspector", "oc-glm", "--builder", "codex", "--base", self.base,
+                    "--model", "openrouter/openai/gpt-6"))
+        self.assertEqual((code, record), (1, None))
+        self.assertIn("another model family", error)
+        launch.assert_not_called()
+
+    def test_a_multi_family_agent_needs_a_model_to_review_or_inspect(self):
+        self.new_seat_agents()
+        with patch.object(runner, "execute", wraps=runner.execute) as launch:
+            code, record, _, error = self.invoke_new("cp-std")           # family set, model left to Copilot's `auto`
+            self.assertEqual((code, record), (1, None))
+            self.assertIn("needs a model", error)
+            launch.assert_not_called()
+        # naming one on the command line is enough
+        code, record, _, error = self.invoke_new("cp-std", extra=("--model", "kimi-pro"))
+        self.assertEqual((code, record["family"]), (0, "kimi"), error)
+
+    def test_a_result_from_a_model_of_another_family_than_claimed_is_refused(self):
+        self.new_seat_agents()
+        with patch.dict(os.environ, {"FAKE_COPILOT_MODEL": "claude-sonnet-5-5"}):
+            code, record, _, _ = self.invoke_new("cp-kimi")
+        self.assertEqual((code, record["status"]), (1, "failed"))
+        self.assertIn("family", record["error"])
+        # a model id whose vendor cannot be read is accepted: nothing contradicts the claim
+        code, record, _, _ = self.invoke_new("cp-kimi")
+        self.assertEqual((code, record["status"]), (0, "completed"))
+
+    def test_a_reply_without_a_valid_review_gets_one_retry_in_the_same_session(self):
+        self.new_seat_agents()
+        for agent in ("oc-glm", "cp-kimi"):
+            with self.subTest(agent=agent):
+                (self.root / "fake-mark").unlink(missing_ok=True)
+                code, record, path, error = self.invoke_new(agent, case="bad_then_good")
+                self.assertEqual((code, record["status"], record.get("retried")), (0, "completed", True), (record, error))
+                self.assertIn("No structured review", record["first_error"])
+                feedback = (path.parent / "retry.txt").read_text(encoding="utf-8")
+                self.assertIn("not a valid review", feedback)
+                self.assertTrue((path.parent / "stdout-1.txt").is_file())
+                argv = json.loads((path.parent / "command-retry.json").read_text(encoding="utf-8"))
+                self.assertIn(record["session_id"], argv)           # resumed, not started again
+                self.assertTrue(any("retry.txt" in a for a in argv))
+
+    def test_two_bad_replies_are_a_failed_review_that_cannot_approve(self):
+        self.new_seat_agents()
+        code, record, path, _ = self.invoke_new("oc-glm", case="always_bad")
+        self.assertEqual((code, record["status"]), (1, "failed"))
+        self.assertIn("No structured review", record["error"])
+        with self.assertRaises(runner.RunError):
+            runner.check_approval(record, self.plan, self.repo)
+        code, record, _, _ = self.invoke_new("oc-glm", case="malformed")      # JSON, but not a review
+        self.assertEqual((code, record["status"]), (1, "failed"))
+
+    def test_failed_or_mismatched_new_seat_runs_do_not_approve(self):
+        self.new_seat_agents()
+        for agent in ("oc-glm", "cp-kimi"):
+            for case in ("turn_failed", "incomplete", "exit"):
+                with self.subTest(agent=agent, case=case):
+                    code, record, _, _ = self.invoke_new(agent, case=case)
+                    self.assertEqual((code, record["status"]), (1, "failed"))
+
+    def test_new_seats_never_build_through_the_runner(self):
+        self.new_seat_agents()
+        with patch.object(runner, "execute", wraps=runner.execute) as launch:
+            code, record, _, error = self.invoke(mode="build", extra=(
+                "--builder", "cp-kimi", "--unreviewed-spec", "--proof", "python -m unittest"))
+            self.assertEqual((code, record), (1, None))
+            self.assertIn("not allowed to build", error)
+            code, record, _, error = self.invoke(mode="build", extra=(
+                "--builder", "oc-coder", "--unreviewed-spec", "--proof", "python -m unittest"))
+            self.assertEqual((code, record), (1, None))
+            self.assertIn("hand-off level", error)
+            # a Copilot agent whose roster entry says it may build is still refused
+            self.configure(agents={"cp-b": {"seat": "copilot", "family": "kimi", "roles": ["consult", "build"]}})
+            code, record, _, error = self.invoke(mode="build", extra=(
+                "--builder", "cp-b", "--unreviewed-spec", "--proof", "python -m unittest"))
+            self.assertEqual(code, 1)
+            self.assertIn("only gives opinions", error)
+        launch.assert_not_called()
+        with self.assertRaises(runner.RunError):
+            runner.command("copilot", "build", Path("/r"))
+        with self.assertRaises(runner.RunError):
+            runner.command("opencode", "build", Path("/r"))
+
+    def test_a_bare_new_seat_or_an_agent_of_unknown_family_cannot_review(self):
+        self.new_seat_agents()
+        self.configure(agents={"oc-none": {"seat": "opencode", "roles": ["consult"]}})
+        for name in ("opencode", "copilot", "oc-none"):
+            with self.subTest(name=name):
+                code, record, _, error = self.invoke(extra=("--reviewer", name))
+                self.assertEqual((code, record), (1, None))
+                self.assertIn("family", error)
+                code, record, _, error = self.invoke(extra=("--provider", name))
+                self.assertEqual((code, record), (1, None))
+                self.assertIn("family", error)
+
+    def test_an_opencode_agent_on_the_hosts_family_cannot_review_without_the_same_family_setup(self):
+        self.configure(agents={"oc-claude": {"seat": "opencode", "model": "openrouter/anthropic/claude-x"}})
+        code, record, _, error = self.invoke(extra=("--reviewer", "oc-claude"))
+        self.assertEqual((code, record), (1, None))
+        self.assertIn("another model family", error)
+
+    def test_session_ids_are_checked_in_each_seats_own_format(self):
+        valid = runner.valid_session
+        self.assertTrue(valid("claude", SESSION) and valid("copilot", SESSION) and valid("gemini", SESSION))
+        self.assertTrue(valid("opencode", "ses_d7a91d95effeknA1b63hWXh4F7"))
+        self.assertFalse(valid("opencode", SESSION))
+        self.assertFalse(valid("opencode", "ses_"))
+        self.assertFalse(valid("opencode", "ses_a b"))
+        self.assertFalse(valid("claude", "ses_d7a91d95effe"))
+        self.assertFalse(valid("copilot", None))
+
+    def test_opencode_gets_the_long_default_timeout_and_copilot_the_short_one(self):
+        self.new_seat_agents()
+        with patch.object(runner, "execute", return_value=0) as launch:
+            self.invoke_new("oc-glm")
+            self.invoke_new("cp-kimi")
+        self.assertEqual([call.args[4] for call in launch.call_args_list], [1500, 600])
+
+    def test_a_consult_only_agent_cannot_be_the_builder(self):
+        self.configure(agents={"ro": {"seat": "codex", "roles": ["consult"]}})
+        code, record, _, error = self.invoke(mode="build", extra=(
+            "--builder", "ro", "--unreviewed-spec", "--proof", "python -m unittest"))
+        self.assertEqual((code, record), (1, None))
+        self.assertIn("not allowed to build", error)
+        self.assertFalse((self.repo / "built.py").exists())
 
     def test_a_guest_cannot_call_guests_and_children_are_marked(self):
         with patch.dict(os.environ, {"COUNCIL_GUEST": "1"}):
@@ -882,8 +1136,14 @@ class RunnerTests(unittest.TestCase):
         report = json.loads(output)
         self.assertEqual(code, 0)
         self.assertEqual(set(report["seats"]), set(runner.PROVIDERS))
-        self.assertTrue(all(seat["installed"] and seat["signed_in"] and seat["version"] == "fake-cli 1.0"
+        self.assertTrue(all(seat["installed"] and seat["version"] == "fake-cli 1.0"
                             for seat in report["seats"].values()))
+        # Copilot and OpenCode have no reliable local sign-in check: unknown, not a guess.
+        # (`opencode auth list` exits 0 with no credentials at all.)
+        self.assertTrue(all(seat["signed_in"] for name, seat in report["seats"].items()
+                            if name not in ("copilot", "opencode")))
+        self.assertIsNone(report["seats"]["copilot"]["signed_in"])
+        self.assertIsNone(report["seats"]["opencode"]["signed_in"])
         self.assertEqual((report["needs_setup"], report["suggested_default_guest"]), (True, "gemini"))
         self.assertEqual(report["usable_guests"], ["gemini", "codex"])
         code, output, _ = self.run_main("seats", "--host", "claude", env={"FAKE_SIGNED_OUT": "1"})
@@ -914,9 +1174,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(roles["same_family"], ["reviewer", "inspector"])
 
     def test_same_family_is_only_allowed_when_the_user_saved_it(self):
-        with self.assertRaisesRegex(runner.RunError, "must be another provider"):
+        with self.assertRaisesRegex(runner.RunError, "must be another model family"):
             runner.resolve_roles("claude", "claude")
-        with self.assertRaisesRegex(runner.RunError, "different provider from the builder"):
+        with self.assertRaisesRegex(runner.RunError, "different model family from the builder"):
             runner.resolve_roles("claude", inspector="claude")
         three = {"seats": ["claude", "codex", "gemini"], "default_guest": {"claude": "claude"}}
         roles = runner.resolve_roles("claude", config=three)
@@ -1019,6 +1279,171 @@ class RunnerTests(unittest.TestCase):
         shim.write_text("@echo off")
         with self.assertRaises(runner.RunError):
             runner.cli_prefix("gemini", str(shim))
+
+
+class AgentRoleTests(unittest.TestCase):
+    CONFIG = {"seats": ["claude", "codex", "gemini"], "agents": {
+        "opus": {"seat": "claude", "model": "opus"},
+        "codex-fast": {"seat": "codex", "model": "gpt-6-luna"},
+        "agy-pro": {"seat": "gemini", "model": "gemini-pro"},
+    }}
+
+    def test_agent_names_are_accepted_for_every_role(self):
+        roles = runner.resolve_roles("claude", reviewer="agy-pro", builder="claude",
+                                     inspector="codex-fast", config=self.CONFIG)
+        self.assertEqual((roles["reviewer"], roles["builder"], roles["inspector"]),
+                         ("agy-pro", "claude", "codex-fast"))
+        self.assertNotIn("same_family", roles)
+
+    def test_same_family_agent_as_reviewer_is_refused_without_same_family_setup(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="opus", config=self.CONFIG)
+
+    def test_inspector_of_builders_family_is_refused(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="agy-pro", builder="codex-fast",
+                                 inspector="codex", config=self.CONFIG)
+
+    def test_unknown_name_is_a_runerror(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="ghost", config=self.CONFIG)
+
+    def test_an_agent_can_be_the_builder_and_the_inspector_avoids_its_family(self):
+        roles = runner.resolve_roles("claude", builder="codex-fast", config=self.CONFIG)
+        self.assertEqual((roles["builder"], roles["reviewer"], roles["inspector"]),
+                         ("codex-fast", "codex", "gemini"))
+        self.assertEqual(roles.get("same_family"), None)
+
+    def test_a_gemini_agent_is_not_a_delegated_builder(self):
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", builder="agy-pro", config=self.CONFIG)
+
+
+class NewSeatRoleTests(unittest.TestCase):
+    """OpenCode and Copilot run many families: only a named agent with a known family can take a role."""
+    CONFIG = {"seats": ["claude", "codex", "gemini", "opencode", "copilot"], "agents": {
+        "oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"},
+        "oc-gpt": {"seat": "opencode", "model": "openrouter/openai/gpt-6"},
+        "oc-nomodel": {"seat": "opencode"},
+        "copilot-std": {"seat": "copilot"},
+        "copilot-gpt": {"seat": "copilot", "model": "gpt-6-luna"},
+    }}
+
+    def test_an_opencode_agent_can_review_and_has_its_models_family(self):
+        roles = runner.resolve_roles("claude", reviewer="oc-glm", config=self.CONFIG)
+        self.assertEqual(roles["reviewer"], "oc-glm")
+        self.assertEqual(runner.roster.resolve("oc-glm", self.CONFIG)["family"], "glm")
+
+    def test_a_bare_seat_or_an_agent_of_unknown_family_cannot_take_a_role(self):
+        for role in ("reviewer", "builder", "inspector"):
+            for name in ("opencode", "copilot", "oc-nomodel", "copilot-std"):
+                with self.subTest(role=role, name=name), self.assertRaisesRegex(runner.RunError, "family"):
+                    runner.resolve_roles("claude", **{role: name}, config=self.CONFIG)
+
+    def test_unknown_family_seats_are_never_picked_for_you(self):
+        # verified, saved, and listed: still not the default inspector
+        config = {**self.CONFIG, "checked": {p: {"works": True} for p in runner.PROVIDERS}}
+        roles = runner.resolve_roles("codex", config=config)
+        self.assertNotIn("opencode", roles.values())
+        self.assertNotIn("copilot", roles.values())
+
+    def test_whoever_builds_never_grades_by_family_across_seats(self):
+        # an OpenCode agent on an OpenAI model is the codex family: it cannot inspect a codex build
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="oc-glm", builder="codex", inspector="oc-gpt", config=self.CONFIG)
+        # and an OpenCode agent on a GLM model can
+        roles = runner.resolve_roles("claude", reviewer="oc-gpt", builder="codex", inspector="oc-glm",
+                                     config=self.CONFIG)
+        self.assertEqual(roles["inspector"], "oc-glm")
+
+    def test_the_two_new_seats_cannot_host(self):
+        for seat in ("opencode", "copilot"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                runner.main(["roles", "--host", seat])
+        self.assertEqual(runner.HOSTS, ("claude", "codex", "gemini"))
+
+    def test_setup_does_not_add_the_new_seats_to_the_default_lineup(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"COUNCIL_HOME": home}), \
+             patch.object(runner, "cli_prefix", return_value=[sys.executable, "-c", ""]), \
+             patch.object(runner, "probe_seat", return_value={"signed_in": True}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(runner.main(["setup", "--host", "claude", "--default-guest", "codex"]), 0)
+            self.assertEqual(runner.load_config()["seats"], ["claude", "codex", "gemini"])
+            self.assertEqual(runner.main(["setup", "--host", "claude", "--default-guest", "codex",
+                                          "--seats", "claude,codex,opencode"]), 0)
+            self.assertEqual(runner.load_config()["seats"], ["claude", "codex", "opencode"])
+
+
+class AgentSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        patcher = patch.dict(os.environ, {"COUNCIL_HOME": self.temp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = runner.main(list(argv))
+        self.stderr = err.getvalue()
+        return code, out.getvalue()
+
+    def test_add_list_remove(self):
+        code, _ = self.main("setup", "--host", "claude", "--add-agent", "oc-kimi", "--seat", "codex",
+                            "--model", "gpt-6-luna", "--roles", "consult,build", "--cost", "free",
+                            "--good-for", "tests,small-features")
+        self.assertEqual(code, 0)
+        code, out = self.main("agents")
+        listed = json.loads(out)
+        self.assertEqual(listed["agents"]["oc-kimi"]["model"], "gpt-6-luna")
+        self.assertEqual(listed["agents"]["oc-kimi"]["family"], "codex")
+        self.assertEqual(self.main("setup", "--host", "claude", "--remove-agent", "oc-kimi")[0], 0)
+        self.assertNotIn("oc-kimi", json.loads(self.main("agents")[1])["agents"])
+
+    def test_agents_lists_entries_that_were_skipped_with_the_error(self):
+        (Path(self.temp.name) / "config.json").write_text(json.dumps({"agents": {
+            "ok-one": {"seat": "codex"}, "broken": {"seat": "nope"}, "liar": {"seat": "claude", "family": "gemini"}}}),
+            encoding="utf-8")
+        report = json.loads(self.main("agents")[1])
+        self.assertEqual(list(report["agents"]), ["ok-one"])
+        self.assertIn("seat must be one of", report["skipped"]["broken"])
+        self.assertIn("family", report["skipped"]["liar"])
+
+    def test_names_are_lowercased(self):
+        self.assertEqual(self.main("setup", "--host", "claude", "--add-agent", "Opus-X", "--seat", "codex",
+                                   "--roles", "consult")[0], 0)
+        self.assertIn("opus-x", json.loads(self.main("agents")[1])["agents"])
+        self.assertEqual(self.main("setup", "--host", "claude", "--remove-agent", "OPUS-X")[0], 0)
+        self.assertEqual(json.loads(self.main("agents")[1])["agents"], {})
+
+    def test_setup_refuses_contradictory_or_mixed_agent_flags(self):
+        base = ("setup", "--host", "claude")
+        for extra in (("--add-agent", "a", "--seat", "codex", "--remove-agent", "a"),
+                      ("--add-agent", "a", "--seat", "codex", "--default-guest", "codex"),
+                      ("--remove-agent", "a", "--seats", "claude,codex"),
+                      ("--add-agent", "a", "--seat", "codex", "--build-connectors", "on"),
+                      ("--remove-agent", "a", "--windows-claude-login", "on")):
+            with self.subTest(extra=extra):
+                code, _ = self.main(*base, *extra)
+                self.assertEqual(code, 1)
+                self.assertIn("setup", self.stderr)
+        self.assertFalse((Path(self.temp.name) / "config.json").exists())
+
+    def test_an_agent_named_like_an_alias_for_another_seat_warns_but_is_saved(self):
+        code, out = self.main("setup", "--host", "claude", "--add-agent", "anthropic", "--seat", "codex")
+        self.assertEqual(code, 0)
+        self.assertIn("alias", self.stderr)
+        self.assertIn("anthropic", json.loads(out)["agents"])
+        self.assertIn("alias", " ".join(json.loads(out)["warnings"]))
+        code, out = self.main("setup", "--host", "claude", "--add-agent", "opus", "--seat", "claude")
+        self.assertEqual((code, self.stderr), (0, ""))
+        self.assertNotIn("warnings", json.loads(out))
+
+    def test_bad_agent_changes_nothing(self):
+        code, _ = self.main("setup", "--host", "claude", "--add-agent", "Bad Name", "--seat", "codex")
+        self.assertEqual(code, 1)
+        self.assertFalse((Path(self.temp.name) / "config.json").exists())
 
 
 if __name__ == "__main__":

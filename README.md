@@ -98,17 +98,19 @@ Limits are set with each CLI's own switches, never by asking the guest to behave
 | **Your connectors and MCP servers** | Off. A reviewer has nothing it could send, post or change. | Off. | On, as if you had that tool open in another window. They act wherever they act. |
 | **Commits, pushes, publishing** | Never. | Never. | Never asked of a guest; those stay with your agent and what you authorized. |
 
-How hard the folder boundary is depends on the family and the setup, and each seat card says exactly what was verified live: [Claude](skills/council/seats/claude.md), [Codex](skills/council/seats/codex.md), [Gemini](skills/council/seats/gemini.md).
+How hard the folder boundary is depends on the family and the setup, and each seat card says exactly what was verified live: [Claude](skills/council/seats/claude.md), [Codex](skills/council/seats/codex.md), [Gemini](skills/council/seats/gemini.md), [OpenCode](skills/council/seats/opencode.md), [Copilot](skills/council/seats/copilot.md).
 
 - **Codex** has the strongest boundary: its shell and file tools are sandboxed to the folder in every setup, and it can build and test inside it.
 - **Claude** is cleanly limited by its tool list in the standard setup. With your own setup turned on it follows your own permission mode, so the folder is where it works, not a wall.
 - **Gemini** through Antigravity cannot run commands as a reviewer, and can only be held to a folder outside your project, so its builds land in a staging folder and get copied in. With your own setup or a shell turned on, its shell is not held to that folder.
+- **OpenCode** (any model it knows: DeepSeek, Kimi, GLM, Qwen, MiniMax, even a Claude or GPT model through it) is limited by a per-run permission file that denies everything and then allows reading the folders it was given. A reviewer has no shell, no web and no Code Mode; a builder can edit only inside its own folder and has no shell. Both were verified live with a free model. It is not guaranteed hook-free: your OpenCode plugins are denied, but whether one's startup hook runs was not checked.
+- **GitHub Copilot** only gives opinions. Writes, commands and memories are denied, child processes are blocked, and every round is capped in AI credits (Copilot's own minimum is 30). Your approved URLs and personal skills stay visible to it.
 
 Every result reports the setup a guest actually had and anything that could act outside its folder.
 
 ## Install
 
-Install Python **3.10+** and sign in to the command-line tools you want to use. Council supports Claude Code (`claude`), Codex (`codex`) and Gemini through Antigravity (`agy`). One working tool is enough. Two give you an independent model family and three let you invite a third reviewer. Council uses those tools' existing accounts and needs no extra Python packages.
+Install Python **3.10+** and sign in to the command-line tools you want to use. Council supports Claude Code (`claude`), Codex (`codex`) and Gemini through Antigravity (`agy`) as hosts and guests, and calls OpenCode (`opencode`) and GitHub Copilot (`copilot`) as guests. One working tool is enough. Two give you an independent model family and three let you invite a third reviewer. Council uses those tools' existing accounts and needs no extra Python packages.
 
 ### Claude Code plugin
 
@@ -155,6 +157,24 @@ Council saves the results in `~/.council/config.json` and chooses a working gues
 python skills/council/scripts/ask.py --check --host claude
 python skills/council/scripts/runner.py seats --host claude
 python skills/council/scripts/runner.py setup --host claude --default-guest gemini --build-connectors off
+```
+
+**Named agents.** Any seat name in a command also takes a name from your roster in `~/.council/config.json`. An agent is a seat plus a model, effort, the roles it may take and a cost tier. Council compares model families, not seat names, so Opus reviewing for a Sonnet host counts as a second look, not an outside view.
+
+| Agent | Seat | Model | Roles | Cost |
+|---|---|---|---|---|
+| `opus` | claude | `opus` (effort high) | consult, build | premium |
+| `haiku` | claude | `haiku` | build | low |
+| `codex-fast` | codex | small GPT (your choice) | consult, build | free |
+| `agy-pro` | gemini | Gemini Pro | consult | free |
+| `oc-deepseek`, `oc-kimi`, `oc-glm`, `oc-qwen`, `oc-minimax` | opencode | one OpenRouter model each | consult | low |
+| `oc-free` | opencode | a free OpenRouter model | consult | free |
+| `oc-coder` | opencode | the builder picked by `bakeoff.py` | build | low |
+| `copilot-std` | copilot | Copilot's default | consult | scarce |
+
+```text
+python skills/council/scripts/runner.py setup --host claude --add-agent haiku --seat claude --model haiku --roles build --cost low
+python skills/council/scripts/runner.py agents
 ```
 
 **Only one subscription?** It still works. When no other tool answers, the guest is a fresh copy of the tool you are already using: a new process with none of the conversation, held to the same limits as any guest. Every report says when that happened, because a copy is a second look and not an outside view; it shares the first one's blind spots.

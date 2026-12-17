@@ -21,11 +21,17 @@ import tempfile
 import time
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import roster  # noqa: E402
+import seats_new  # noqa: E402
 
-PROVIDERS = ("claude", "codex", "gemini")
+PROVIDERS = tuple(roster.SEATS)
+# Seats that can host a session and be the default guest. OpenCode and Copilot are guests only, and
+# they are never picked automatically: they run many model families, so they are named as agents.
+HOSTS = ("claude", "codex", "gemini")
 GUEST_PREFERENCE = ("gemini", "codex", "claude")
 # The Gemini family is reached through the Antigravity CLI, whose executable is `agy`.
-EXECUTABLE = {"claude": "claude", "codex": "codex", "gemini": "agy"}
+EXECUTABLE = {seat: info["exe"] for seat, info in roster.SEATS.items()}
 SEVERITIES = ("high", "medium", "low")
 REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False,
@@ -48,6 +54,27 @@ REVIEW_SCHEMA = {
 
 class RunError(Exception):
     pass
+
+
+class InvalidReview(RunError):
+    """A guest answered, but not with a usable review. `session` lets the caller ask once more."""
+
+    def __init__(self, message, session=None):
+        super().__init__(message)
+        self.session = session
+
+
+def valid_session(provider: str, session) -> bool:
+    """Each CLI names its conversations its own way: UUIDs, except OpenCode's ses_ ids."""
+    if not isinstance(session, str):
+        return False
+    if provider == "opencode":
+        return re.fullmatch(r"ses_[A-Za-z0-9]+", session) is not None
+    try:
+        uuid.UUID(session)
+    except ValueError:
+        return False
+    return True
 
 
 def digest(data: bytes) -> str:
@@ -168,7 +195,7 @@ def saved_guest(config: dict, host: str | None) -> str | None:
     It may be the host's own family: someone with one subscription gets a fresh copy of the same
     tool, started with none of the conversation, as their second opinion.
     """
-    if host not in PROVIDERS:
+    if host not in HOSTS:
         return None
     guests = config.get("default_guest")
     if not isinstance(guests, dict) or host not in guests:
@@ -177,7 +204,7 @@ def saved_guest(config: dict, host: str | None) -> str | None:
                     host if host in working else None)
     guest = guests[host]
     explicit = config.get("seats") if isinstance(config.get("seats"), list) else None
-    if guest not in PROVIDERS or (explicit and guest not in explicit):
+    if guest not in HOSTS or (explicit and guest not in explicit):
         return None
     return guest
 
@@ -185,6 +212,24 @@ def saved_guest(config: dict, host: str | None) -> str | None:
 def resolve_roles(host: str, reviewer: str | None = None, builder: str | None = None,
                   inspector: str | None = None, config: dict | None = None) -> dict:
     config = config or {}
+
+    def family(name: str, *, named: bool = False) -> str:
+        try:
+            found = roster.resolve(name, config)["family"]
+        except KeyError:
+            raise RunError(f"Unknown seat or agent '{name}'. `runner.py agents` lists them.") from None
+        if named and found == "unknown":
+            # "Whoever writes never grades" compares families, so an unknown one cannot take part.
+            raise RunError(f"'{name}' runs many model families and none is set for it. Use an agent with a "
+                           "model (or a family) so its family is known.")
+        return found
+
+    def seat(name: str) -> str:
+        return roster.resolve(name, config)["seat"]
+
+    for named in (reviewer, builder, inspector):
+        if named:
+            family(named, named=True)
     seats = configured_seats(config, host)
     # One usable family can work in a separate session.
     same_family = saved_guest(config, host) == host
@@ -195,29 +240,31 @@ def resolve_roles(host: str, reviewer: str | None = None, builder: str | None = 
         reviewer = saved_guest(config, host) or next(iter(others), None)
         if not reviewer:
             raise RunError("No other provider is set up to review. Run setup, or name one with --reviewer.")
-    if reviewer == host and not same_family:
-        raise RunError("The plan reviewer must be another provider. Change the host to swap roles, or run "
+    if family(reviewer) == family(host) and not same_family:
+        raise RunError("The plan reviewer must be another model family. Change the host to swap roles, or run "
                        "setup with the host's own family as the default guest to use a fresh copy of it.")
     builder = builder or host
-    if builder == "gemini" and host != "gemini":
+    if seat(builder) == "gemini" and host != "gemini":
         raise RunError("Gemini cannot be a delegated builder through this runner. Let the host or another "
                        "provider build, or use the hand-off level (ask.py).")
     if not inspector:
         # Whoever built it never grades it. Prefer a family that neither planned nor reviewed,
         # then one that is not the host, then any other seat.
-        others = [p for p in seats if p != builder]
-        cold = [p for p in others if p not in (host, reviewer)]
-        inspector = next(iter(cold or [p for p in others if p != host] or others), None)
+        # A seat whose family is unknown (a bare opencode or copilot) is never picked for you.
+        others = [p for p in seats if family(p) not in ("unknown", family(builder))]
+        cold = [p for p in others if family(p) not in (family(host), family(reviewer))]
+        inspector = next(iter(cold or [p for p in others if family(p) != family(host)] or others), None)
         if not inspector and same_family:
             inspector = builder     # no other family at all: a fresh copy that saw none of the build
-    if not inspector or (inspector == builder and not same_family):
-        raise RunError("The inspector must be a different provider from the builder.")
+    if not inspector or (family(inspector) == family(builder) and not same_family):
+        raise RunError("The inspector must be a different model family from the builder.")
     roles = {"host": host, "planner": host, "reviewer": reviewer,
              "builder": builder, "inspector": inspector}
-    if reviewer == host or inspector == builder:
+    same = [role for role, hit in (("reviewer", family(reviewer) == family(host)),
+                                   ("inspector", family(inspector) == family(builder))) if hit]
+    if same:
         # Say it wherever the roles are shown: this is a second look, not an outside view.
-        roles["same_family"] = [role for role, same in (("reviewer", reviewer == host),
-                                                        ("inspector", inspector == builder)) if same]
+        roles["same_family"] = same
     return roles
 
 
@@ -279,6 +326,14 @@ def snapshot(repo: Path, base: str) -> dict:
     value = {"base": base_id, "files": files, "diff_sha256": digest(diff)}
     value["sha256"] = digest(json.dumps(value, sort_keys=True).encode())
     return value
+
+
+def review_passes(value) -> bool:
+    try:
+        validate_review(value)
+    except RunError:
+        return False
+    return True
 
 
 def validate_review(value) -> dict:
@@ -363,8 +418,20 @@ def gemini_settings(repo: Path, run_dir: Path) -> dict:
 
 
 def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
-            session=None, mcp_off=(), connectors=False, repo: Path | None = None) -> list[str]:
+            session=None, mcp_off=(), connectors=False, repo: Path | None = None,
+            max_credits=None, brief: str = "prompt.txt") -> list[str]:
     review = mode != "build"
+    if provider == "opencode":
+        if not review:
+            raise RunError("OpenCode builds go through the hand-off level (ask.py --write), not this runner.")
+        return seats_new.opencode_args(model=model, agent="council-review", brief=str(run_dir / brief),
+                                       session=session)
+    if provider == "copilot":
+        if not review:
+            raise RunError("Copilot only gives opinions; it never builds.")
+        return seats_new.copilot_args(model=model, brief=str(run_dir / brief), run_dir=str(run_dir),
+                                      repo=str(repo), read_dirs=[], session=session or str(uuid.uuid4()),
+                                      max_credits=max_credits)
     if provider == "gemini":
         if not review:
             raise RunError("Gemini cannot be a delegated builder through this runner: inside a checkout "
@@ -424,6 +491,15 @@ def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
     if effort:
         args += ["--effort", effort]
     return args
+
+
+def guest_env(provider: str, run_dir: Path) -> dict | None:
+    """The environment that points each new seat at its per-run limits."""
+    if provider == "opencode":
+        return {**os.environ, **seats_new.opencode_env(run_dir / "opencode.json")}
+    if provider == "copilot":
+        return {**os.environ, **seats_new.COPILOT_ENV}
+    return None
 
 
 def execute(argv: list[str], prompt: str, repo: Path, run_dir: Path, timeout: int, *, child_env=None) -> int:
@@ -531,6 +607,19 @@ def parse_result(provider: str, mode: str, run_dir: Path, expected_session=None)
                     "tools_used": tools,
                     "refused_tool_calls": sum(1 for step in steps if step.get("tool_name")
                                               and step.get("state") == "ERROR")}
+    elif provider in ("opencode", "copilot"):
+        if mode == "build":
+            raise RunError(f"{provider} does not build through this runner.")
+        got = (seats_new.parse_opencode if provider == "opencode" else seats_new.parse_copilot)(stdout)
+        if got["error"]:
+            raise RunError(f"{provider} did not finish successfully: {got['error']}")
+        session = got["session_id"]
+        try:
+            value = seats_new.extract_review(got["text"], valid=review_passes)
+        except ValueError:
+            raise InvalidReview("No structured review in the reply.", session) from None
+        metadata = {"usage": got["usage"], "observed_models": [got["model"]] if got["model"] else [],
+                    "tools_used": got["tools_used"], "refused_tool_calls": got["refused_tool_calls"]}
     else:
         envelope = json.loads(stdout)
         # Some CLI versions emit an array of init/assistant/result events for JSON.
@@ -549,14 +638,18 @@ def parse_result(provider: str, mode: str, run_dir: Path, expected_session=None)
                     "observed_models": list(envelope.get("modelUsage", {})),
                     "permission_denials": envelope.get("permission_denials", []),
                     "total_cost_usd": envelope.get("total_cost_usd")}
-    try:
-        uuid.UUID(session)
-    except (ValueError, TypeError, AttributeError) as exc:
-        raise RunError("CLI did not return a valid session UUID.") from exc
+    if not valid_session(provider, session):
+        raise RunError("CLI did not return a valid session id." if provider == "opencode"
+                       else "CLI did not return a valid session UUID.")
     if expected_session and session != expected_session:
         raise RunError("CLI resumed a different session; refusing its result.")
     if mode != "build":
-        value = validate_review(value)
+        try:
+            value = validate_review(value)
+        except RunError as exc:
+            if provider in ("opencode", "copilot"):
+                raise InvalidReview(str(exc), session) from None
+            raise
     elif not isinstance(value, str) or not value.strip():
         raise RunError("Build report is empty.")
     return {"session_id": session, "response": value, **metadata}
@@ -580,10 +673,8 @@ def previous_record(path: Path, repo: Path, plan: Path, provider: str, mode: str
                           "requested_effort": effort, "status": "completed"}.items():
         if record.get(key) != expected:
             raise RunError(f"Resume {key} does not match this run. Start fresh instead.")
-    try:
-        uuid.UUID(record["session_id"])
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise RunError("Resume record has no valid session UUID.") from exc
+    if not valid_session(provider, record.get("session_id")):
+        raise RunError("Resume record has no valid session id.")
     return record
 
 
@@ -605,29 +696,59 @@ def run(args) -> int:
         # The approval says who reviewed the plan, so the inspector can be a seat that did not.
         try:
             approved = json.loads(Path(args.approval).read_text(encoding="utf-8"))
-            reviewer = approved.get("provider") if approved.get("mode") == "review" else None
+            reviewer = (approved.get("agent") or approved.get("provider")) if approved.get("mode") == "review" else None
         except (OSError, ValueError, AttributeError):
             reviewer = None
-        reviewer = reviewer if reviewer in PROVIDERS and reviewer != args.host else None
+        try:
+            ok = reviewer and roster.resolve(reviewer, config)["family"] != roster.family_of(args.host)
+        except KeyError:
+            ok = False
+        reviewer = reviewer if ok else None
     roles = resolve_roles(args.host, reviewer=reviewer, builder=args.builder,
                           inspector=args.inspector, config=config)
-    provider = args.provider or (roles["builder"] if args.mode == "build" else
-                                 roles["inspector"] if args.mode == "inspect" else roles["reviewer"])
+    agent = args.provider or (roles["builder"] if args.mode == "build" else
+                              roles["inspector"] if args.mode == "inspect" else roles["reviewer"])
+    try:
+        # The model that will really run decides the family on a multi-family seat, so `--model` cannot
+        # turn a same-family guest into an apparent outsider.
+        profile = roster.resolve(agent, config, model=args.model)
+    except KeyError:
+        raise RunError(f"Unknown seat or agent '{agent}'. `runner.py agents` lists them.") from None
+    provider = profile["seat"]
+    args.model = args.model or profile["model"]
+    args.effort = args.effort or profile["effort"]
+    host_family = roster.family_of(args.host)
+    builder_family = roster.resolve(roles["builder"], config)["family"]
     same_family = saved_guest(config, args.host) == args.host
-    if args.mode == "review" and provider == args.host and not same_family:
-        raise RunError("Plan review must use the provider opposite the planner/host.")
-    if args.mode == "inspect" and provider == roles["builder"] and not same_family:
-        raise RunError("Inspection must use the provider opposite the builder.")
-    if args.mode == "build" and provider != roles["builder"]:
+    if args.mode == "review" and profile["family"] == host_family and not same_family:
+        raise RunError("Plan review must use another model family than the planner/host.")
+    if args.mode == "inspect" and profile["family"] == builder_family and not same_family:
+        raise RunError("Inspection must use another model family than the builder.")
+    if args.mode == "build" and agent != roles["builder"]:
         raise RunError("Build provider must match the builder. Use --builder to change both roles.")
+    if args.mode == "build" and "build" not in profile["roles"]:
+        raise RunError(f"Agent '{agent}' is not allowed to build (roles: {', '.join(profile['roles'])}).")
     if args.mode == "build" and provider == "gemini":
         raise RunError("Gemini cannot be a delegated builder through this runner. Let the host or "
                        "another provider build, or use the hand-off level (ask.py).")
+    if args.mode == "build" and provider == "opencode":
+        raise RunError("OpenCode builds go through the hand-off level (ask.py --write), not this runner.")
+    if args.mode == "build" and provider == "copilot":
+        raise RunError("Copilot only gives opinions; it never builds.")
+    if args.mode in ("review", "inspect") and roster.SEATS[provider]["family"] is None and not args.model:
+        # Copilot's `auto` (and OpenCode's default) pick the vendor on the server side, so a family written
+        # in the roster cannot be trusted without a model that pins it.
+        raise RunError(f"'{agent}' runs many model families and needs a model to review or inspect: give the "
+                       "agent a model or pass --model, so the model that answers is the one whose family is checked.")
+    if args.mode in ("review", "inspect") and profile["family"] == "unknown":
+        # --provider reaches here without passing the role checks, which compare families.
+        raise RunError(f"'{agent}' runs many model families and none is known for its model. Use an agent "
+                       "whose model names a known vendor (or set its family).")
     # Record the roles this call actually used, not only the defaults.
     if args.mode in ("review", "inspect"):
-        roles["reviewer" if args.mode == "review" else "inspector"] = provider
+        roles["reviewer" if args.mode == "review" else "inspector"] = agent
     if args.timeout is None:
-        args.timeout = 1500 if provider == "gemini" else 600
+        args.timeout = 1500 if provider in ("gemini", "opencode") else 600
     # Bind approval and the dispatched work order to the same captured bytes.
     plan_body = plan.read_bytes()
     if args.mode == "check":
@@ -660,7 +781,8 @@ def run(args) -> int:
         raise RunError("Keep run artifacts outside the target checkout so they do not contaminate its diff.")
     root.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="claudex-", dir=root))
-    record = {"status": "running", "mode": args.mode, "provider": provider, "roles": roles,
+    record = {"status": "running", "mode": args.mode, "provider": provider,
+              "agent": profile["agent"], "family": profile["family"], "roles": roles,
               "repo": str(repo), "plan": str(plan), "plan_sha256": digest(plan_body),
               "requested_model": args.model, "requested_effort": args.effort,
               "build_connectors": connectors if args.mode == "build" else None,
@@ -714,6 +836,10 @@ def run(args) -> int:
             prompt += json.dumps(before, ensure_ascii=False) + "\nTRACKED DIFF:\n" + diff
         if args.feedback:
             prompt += "\nHOST DISPOSITIONS / FIX REQUEST:\n" + Path(args.feedback).read_text(encoding="utf-8")
+        if provider in ("opencode", "copilot"):
+            # No schema flag on these CLIs: the JSON is taken from the reply text and checked here.
+            prompt += ("\nReturn only one JSON object with exactly these keys: verdict, summary, findings, "
+                       "coverage, limitations. It must match this schema:\n" + json.dumps(REVIEW_SCHEMA) + "\n")
         (run_dir / "prompt.txt").write_text(prompt, encoding="utf-8", newline="")
         prefix = cli_prefix(provider, args.cli)
         version = subprocess.run(prefix + ["--version"], capture_output=True, timeout=30)
@@ -727,18 +853,49 @@ def run(args) -> int:
         if provider == "gemini":
             save(run_dir / "gemini-settings.json", gemini_settings(repo, run_dir))
             prompt = ""  # delivered as prompt.txt; nothing goes to the child's stdin
-        argv = prefix + command(provider, args.mode, run_dir, args.model, args.effort,
-                                previous["session_id"] if previous else None, mcp_off, connectors, repo)
+        if provider == "opencode":
+            save(run_dir / "opencode.json", seats_new.opencode_config([str(repo), str(run_dir)], None,
+                                                                       workdir=str(repo)))
+        if provider in ("opencode", "copilot"):
+            prompt = ""  # attached or read from prompt.txt; nothing goes to the child's stdin
+        # Copilot takes a conversation id from us, and echoes it: that is how a resume is confirmed.
+        session = previous["session_id"] if previous else (str(uuid.uuid4()) if provider == "copilot" else None)
+        guest = dict(mcp_off=mcp_off, connectors=connectors, repo=repo, max_credits=profile["max_credits"])
+        argv = prefix + command(provider, args.mode, run_dir, args.model, args.effort, session, **guest)
         save(run_dir / "command.json", argv)
         print(json.dumps({"provider": provider, "model": args.model or "CLI default (unresolved)",
                           "mode": args.mode, "artifacts": str(run_dir)}), flush=True)
-        code = execute(argv, prompt, repo, run_dir, args.timeout,
-                       child_env=provider_env(provider, prefix, config))
+        child_env = guest_env(provider, run_dir) or provider_env(provider, prefix, config)
+        code = execute(argv, prompt, repo, run_dir, args.timeout, child_env=child_env)
         record["exit_code"] = code
         if code:
             raise RunError(f"{provider} exited {code}; inspect stdout.txt and stderr.txt.")
-        record.update(parse_result(provider, args.mode, run_dir,
-                                   previous["session_id"] if previous else None))
+        try:
+            parsed = parse_result(provider, args.mode, run_dir, session)
+        except InvalidReview as bad:
+            if not bad.session:
+                raise
+            # One retry, in the same conversation, telling the guest what was wrong with its reply.
+            for name in ("stdout", "stderr"):
+                (run_dir / f"{name}.txt").replace(run_dir / f"{name}-1.txt")
+            (run_dir / "retry.txt").write_text(
+                f"Your reply was not a valid review: {bad} Reply with only the JSON object.\n", encoding="utf-8")
+            argv = prefix + command(provider, args.mode, run_dir, args.model, args.effort, bad.session,
+                                    brief="retry.txt", **guest)
+            save(run_dir / "command-retry.json", argv)
+            record.update(retried=True, first_error=str(bad))
+            code = execute(argv, "", repo, run_dir, args.timeout, child_env=child_env)
+            record["exit_code"] = code
+            if code:
+                raise RunError(f"{provider} exited {code} on the retry; inspect stdout.txt and stderr.txt.") from None
+            parsed = parse_result(provider, args.mode, run_dir, bad.session)
+        record.update(parsed)
+        observed = (parsed.get("observed_models") or [None])[0]
+        if roster.SEATS[provider]["family"] is None and observed:
+            seen = roster.family_of(provider, observed)
+            if seen != "unknown" and seen != profile["family"]:
+                raise RunError(f"{provider} answered with {observed} ({seen} family), not the {profile['family']} "
+                               "family this role was checked against; refusing the result.")
         if digest(plan.read_bytes()) != record["plan_sha256"]:
             raise RunError("Plan changed during the run; result cannot approve the current plan.")
         if before and snapshot(repo, args.base)["sha256"] != before["sha256"]:
@@ -760,7 +917,9 @@ def run(args) -> int:
     return 0 if record["status"] == "completed" else 1
 
 
-SIGN_IN_CHECK = {"codex": ["login", "status"], "claude": ["auth", "status"], "gemini": ["models"]}
+# None: the CLI has no cheap local sign-in check, so the answer is "unknown" rather than a guess.
+SIGN_IN_CHECK = {"codex": ["login", "status"], "claude": ["auth", "status"], "gemini": ["models"],
+                 "opencode": None, "copilot": None}   # `opencode auth list` exits 0 with no credentials
 
 
 def windows_claude_candidate(prefix: list[str]) -> bool:
@@ -847,6 +1006,8 @@ def probe_seat(provider: str, *, windows_claude_login: bool | None = None, confi
                                  capture_output=True, timeout=20)
         text = version.stdout.decode("utf-8", errors="replace").strip()
         info["version"] = text.splitlines()[0] if version.returncode == 0 and text else None
+        if SIGN_IN_CHECK[provider] is None:
+            return info
         check = login_status(provider, prefix)
         env = provider_env(provider, prefix, config, windows_claude_login=windows_claude_login, status=check)
         if env is not None:
@@ -922,7 +1083,7 @@ def save_setup(args) -> dict:
     # An earlier choice of seats stands unless --seats is given again.
     # Default seats: installed and not known to be signed out, so a dead seat is never routed to.
     seats = ([s.strip() for s in args.seats.split(",")] if args.seats else list(saved) if saved else
-             [p for p in PROVIDERS if installed(p) and not signed_out(p)])
+             [p for p in HOSTS if installed(p) and not signed_out(p)])
     if any(s not in PROVIDERS for s in seats):
         raise RunError("--seats takes a comma-separated list of: " + ", ".join(PROVIDERS))
     for needed in (args.host, guest):
@@ -940,21 +1101,82 @@ def save_setup(args) -> dict:
     return config
 
 
+def save_agent(args) -> dict:
+    if args.add_agent and args.remove_agent:
+        raise RunError("setup: --add-agent and --remove-agent cannot be used together. Run them one at a time.")
+    mixed = [flag for flag, value in (("--default-guest", args.default_guest), ("--seats", args.seats),
+                                      ("--build-connectors", args.build_connectors),
+                                      ("--windows-claude-login", args.windows_claude_login)) if value is not None]
+    if mixed:
+        raise RunError(f"setup: {', '.join(mixed)} cannot be combined with --add-agent or --remove-agent, "
+                       "which change only the roster. Run them as separate setup calls.")
+    config = load_config(for_update=True)
+    try:
+        if args.remove_agent:
+            roster.remove_agent(config, args.remove_agent)
+        else:
+            entry = {"seat": args.seat, "model": args.model, "effort": args.effort, "family": args.family,
+                     "cost": args.cost, "max_credits": args.max_credits}
+            if args.roles:
+                entry["roles"] = [r.strip() for r in args.roles.split(",") if r.strip()]
+            if args.good_for:
+                entry["good_for"] = [g.strip() for g in args.good_for.split(",") if g.strip()]
+            roster.add_agent(config, args.add_agent, {k: v for k, v in entry.items() if v is not None})
+    except ValueError as exc:
+        raise RunError(str(exc)) from None
+    config.setdefault("version", 1)
+    save_config(config)
+    report = {"agents": {n: roster.resolve(n, config) for n in roster.agents(config)}}
+    if args.add_agent and (clash := alias_clash(args.add_agent, args.seat)):
+        report["warnings"] = [clash]
+        print(f"claudex-loop: warning: {clash}", file=sys.stderr)
+    return report
+
+
+def alias_clash(name: str, seat: str) -> str | None:
+    """ask.py tries a roster name before its aliases, so a clash is allowed, but worth saying."""
+    try:
+        import ask
+    except ImportError:
+        return None
+    other = ask.ALIASES.get(name)
+    if other and other != seat:
+        return (f"agent '{name}' is also an ask.py alias for the {other} seat; the agent wins, so "
+                f"`ask.py {name}` now means your {seat} agent, not {other}.")
+    return None
+
+
+def agents_report() -> dict:
+    config = load_config()
+    return {"config_path": str(council_home() / "config.json"),
+            "seats": {s: {"name": i["name"], "family": i["family"]} for s, i in roster.SEATS.items()},
+            "agents": {n: roster.resolve(n, config) for n in roster.agents(config)},
+            "skipped": roster.check_agents(config)[1]}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup"))
-    parser.add_argument("--host", choices=PROVIDERS,
+    parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup", "agents"))
+    parser.add_argument("--host", choices=HOSTS,
                         help="Actual host of the user conversation; do not infer from installed binaries.")
-    parser.add_argument("--builder", choices=PROVIDERS)
-    parser.add_argument("--reviewer", choices=PROVIDERS, help="Plan reviewer; default is the saved guest.")
-    parser.add_argument("--inspector", choices=PROVIDERS, help="Final inspector; never the builder.")
-    parser.add_argument("--default-guest", choices=PROVIDERS, help="setup: the outside agent to use by default.")
+    parser.add_argument("--builder", type=str.lower, help="Builder: a seat or an agent name.")
+    parser.add_argument("--reviewer", type=str.lower, help="Plan reviewer (a seat or an agent name); default is the saved guest.")
+    parser.add_argument("--inspector", type=str.lower, help="Final inspector (a seat or an agent name); never the builder.")
+    parser.add_argument("--default-guest", choices=HOSTS, help="setup: the outside agent to use by default.")
     parser.add_argument("--windows-claude-login", choices=("auto", "on", "off"),
                         help="setup: native Claude Code can use an existing Windows login when signed out (auto by default).")
     parser.add_argument("--build-connectors", choices=("on", "off"),
                         help="setup: whether a guest that builds gets the user's MCP servers and connectors.")
     parser.add_argument("--seats", help="setup: comma-separated providers that take part (default: installed).")
-    parser.add_argument("--provider", choices=PROVIDERS)
+    parser.add_argument("--add-agent", type=str.lower, help="setup: add or replace a named agent in the roster.")
+    parser.add_argument("--remove-agent", type=str.lower, help="setup: remove a named agent from the roster.")
+    parser.add_argument("--seat", help="setup --add-agent: which CLI the agent runs on.")
+    parser.add_argument("--roles", help="setup --add-agent: comma-separated consult,build.")
+    parser.add_argument("--cost", choices=roster.COSTS, help="setup --add-agent: cost tier.")
+    parser.add_argument("--good-for", help="setup --add-agent: comma-separated task words.")
+    parser.add_argument("--family", help="setup --add-agent: override the family inferred from the model.")
+    parser.add_argument("--max-credits", type=int, help="setup --add-agent: per-call credit cap (copilot).")
+    parser.add_argument("--provider", type=str.lower, help="A seat or an agent name.")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--plan", default="PLAN.md")
     parser.add_argument("--model", help="Explicit model override; omitted means provider CLI default.")
@@ -982,11 +1204,17 @@ def main(argv=None) -> int:
         if args.mode == "seats":
             print(json.dumps(seats_report(args.host), indent=2))
             return 0
+        if args.mode == "agents":
+            print(json.dumps(agents_report(), indent=2))
+            return 0
         if not args.host:
             raise RunError("--host is required: the provider the user is actually talking to.")
         if (os.environ.get("COUNCIL_GUEST") or os.environ.get("JURY_GUEST")) and args.mode in ("review", "build", "inspect"):
             raise RunError("This agent was itself called as a Council guest, and a guest does not call "
                            "other agents. Do the task yourself.")
+        if args.mode == "setup" and (args.add_agent or args.remove_agent):
+            print(json.dumps(save_agent(args), indent=2))
+            return 0
         if args.mode == "setup":
             print(json.dumps(save_setup(args), indent=2))
             return 0

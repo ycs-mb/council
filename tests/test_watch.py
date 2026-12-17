@@ -81,6 +81,58 @@ class WatchCase(unittest.TestCase):
         return folder
 
 
+FIXTURES = ROOT / "tests" / "fixtures"
+
+
+class NewSeatActivityTests(unittest.TestCase):
+    """Streams captured from OpenCode v2.6.1 and Copilot CLI 1.0.128 (tests/fixtures)."""
+
+    def lines(self, name, seat):
+        return watch.parse_events(FIXTURES / name, seat)
+
+    def test_opencode_read_and_say_lines(self):
+        lines, model = self.lines("opencode-read.jsonl", "opencode")
+        self.assertIsNone(model)
+        self.assertEqual([l["kind"] for l in lines], ["read", "read", "say"])
+        self.assertTrue(all(l["state"] == "ok" for l in lines[:2]))
+        self.assertEqual(lines[1]["text"], "tmp/oc-probe/hello.txt")
+        self.assertIn("hi", lines[-1]["text"])
+
+    def test_opencode_refused_calls_are_no_lines(self):
+        lines, _ = self.lines("opencode-followup-refused.jsonl", "opencode")
+        refused = [l for l in lines if l["state"] == "no"]
+        self.assertEqual([l["kind"] for l in refused], ["read", "read"])
+        self.assertEqual(refused[0]["text"], "/etc/hosts")
+        self.assertTrue(any(l["kind"] == "read" and l["state"] == "ok" and l["tool"] == "glob" for l in lines))
+
+    def test_opencode_writes_show_as_writes(self):
+        lines, _ = self.lines("opencode-build.jsonl", "opencode")
+        writes = [l for l in lines if l["kind"] == "write"]
+        self.assertEqual([l["state"] for l in writes][:2], ["no", "ok"])
+
+    def test_copilot_lines_and_model(self):
+        lines, model = self.lines("copilot-read.jsonl", "copilot")
+        self.assertEqual(model, "mai-code-2-flash")
+        by_tool = {l["tool"]: l for l in lines if l.get("tool")}
+        self.assertEqual((by_tool["view"]["kind"], by_tool["view"]["state"]), ("read", "ok"))
+        self.assertEqual((by_tool["bash"]["kind"], by_tool["bash"]["state"]), ("cmd", "no"))
+        self.assertEqual(by_tool["bash"]["text"], "printf '1' > x.txt && echo 1")
+        self.assertEqual((by_tool["apply_patch"]["kind"], by_tool["apply_patch"]["state"]), ("write", "no"))
+        self.assertEqual(lines[-1]["kind"], "say")
+        self.assertIn("hi", lines[-1]["text"])
+
+    def test_errors_and_unknown_events_do_not_crash(self):
+        for name, seat in (("opencode-error.jsonl", "opencode"), ("copilot-error.jsonl", "copilot")):
+            self.assertEqual(self.lines(name, seat)[0], [])
+        self.assertEqual(watch.parse_events(FIXTURES / "nope.jsonl", "copilot"), ([], None))
+
+    def test_the_new_seats_have_display_names_in_the_page_and_the_viewer(self):
+        self.assertEqual((watch.NAMES["opencode"], watch.NAMES["copilot"]), ("OpenCode", "GitHub Copilot"))
+        page = (ROOT / "skills/council/scripts/watch/index.html").read_text(encoding="utf-8")
+        self.assertIn('opencode:"OpenCode"', page)
+        self.assertIn('copilot:"GitHub Copilot"', page)
+
+
 class RoomTests(WatchCase):
     def test_two_guests_and_the_host_come_back_as_one_timeline_in_time_order(self):
         gemini = make_run(self.base / "g", "gemini", [("2026-01-01T10:10:00", 600, "Gemini says no.")],
@@ -383,6 +435,22 @@ class ServerTests(WatchCase):
             self.assertEqual(route(), {"seat": "codex", "fallback": True})
             working.clear()
             self.assertIsNone(route())
+
+    def test_a_seat_without_a_display_name_neither_crashes_routing_nor_vanishes(self):
+        with patch.object(watch.plan_runner, "probe_seat", return_value={"installed": True, "signed_in": True}), \
+             patch.object(watch.plan_runner, "load_config", return_value={"seats": ["mystery", "gemini"]}), \
+             patch.object(watch.plan_runner, "GUEST_PREFERENCE", ("mystery", "gemini")):
+            route = watch.reviewer_for({"host": "claude", "seats": []}, {"speaker": "Gemini"})
+        self.assertEqual(route, {"seat": "mystery", "fallback": False})
+        job = self.base / "job"
+        job.mkdir()
+        (job / "request.json").write_text(json.dumps(
+            {"seat": "mystery", "target": {"key": "k"}, "concern": "c", "fallback": False}), encoding="utf-8")
+        items = watch.challenge_items(job)
+        self.assertEqual([i["type"] for i in items], ["note", "turn"])
+        self.assertEqual(items[1]["seat"], "mystery")
+        (job / "request.json").write_text(json.dumps({"seat": 7}), encoding="utf-8")
+        self.assertEqual(watch.challenge_items(job), [])
 
     def test_windows_login_is_scoped_to_the_claude_probe_and_matching_invitation(self):
         with patch.object(watch, "WINDOWS_CLAUDE_LOGIN", True), \

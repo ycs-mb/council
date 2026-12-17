@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import shutil
 import os
 from pathlib import Path
 import subprocess
@@ -25,6 +26,10 @@ CODEX_STANDARD_FEATURES = ("apps", "plugins", "hooks", "multi_agent", "computer_
 CODEX_ISOLATED_FEATURES = CODEX_STANDARD_FEATURES
 GEMINI_DENY = ("command(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)")
 GEMINI_SHELL_NOTE = "its shell is on and is not held to the write folder"
+
+
+def fwd_path(p):
+    return str(Path(p).resolve()).replace("\\", "/")
 
 
 def option_values(argv, flag):
@@ -50,15 +55,20 @@ if argv[:2] == ['mcp', 'list']:
     print(os.environ.get('FAKE_MCP', '[]'))
     sys.exit(0)
 
-if argv in (['--version'], ['login', 'status'], ['auth', 'status'], ['models']):
+if argv in (['--version'], ['login', 'status'], ['auth', 'status'], ['auth', 'list'], ['models']):
     print('fake-cli 1.0')
     sys.exit(0)
 
 codex = argv[:1] == ['exec']
+opencode = argv[:1] == ['run']
+copilot = '--no-ask-user' in argv
 gemini = '--output-format' in argv and argv[argv.index('--output-format') + 1] == 'stream-json'
 invocation.write_text(json.dumps({
-    'argv': argv, 'cwd': os.getcwd(), 'brief': None if gemini else sys.stdin.read(),
+    'argv': argv, 'cwd': os.getcwd(), 'brief': None if (gemini or opencode or copilot) else sys.stdin.read(),
     'guest': os.environ.get('COUNCIL_GUEST'),
+    'env_config': os.environ.get('OPENCODE_CONFIG'),
+    'env_project_config_off': os.environ.get('OPENCODE_DISABLE_PROJECT_CONFIG'),
+    'env_no_spawn': os.environ.get('COPILOT_ALLOW_PROCESS_SPAWN'),
 }), encoding='utf-8')
 case = os.environ['FAKE_CASE']
 if case == 'timeout':
@@ -85,6 +95,43 @@ if codex:
         emit({'type': 'turn.failed', 'error': {'message': 'quota exhausted'}})
     elif case != 'incomplete':
         emit({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}})
+elif copilot:
+    # The same event shapes Copilot CLI 1.0.128 printed (see tests/fixtures/copilot-*.jsonl).
+    sid = argv[argv.index('--session-id') + 1]
+    if case == 'wrong_session':
+        sid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    emit({'type': 'session.start', 'data': {'sessionId': sid, 'selectedModel': 'auto'}})
+    if case == 'turn_failed':
+        emit({'type': 'session.error', 'data': {'errorType': 'query', 'message': 'quota exhausted'}})
+        emit({'type': 'result', 'sessionId': sid, 'exitCode': 1, 'usage': {'premiumRequests': 0}})
+        sys.exit(1)
+    if case == 'tool_steps':
+        emit({'type': 'tool.execution_start', 'data': {'toolCallId': 'c1', 'toolName': 'bash'}})
+        emit({'type': 'tool.execution_complete', 'data': {'toolCallId': 'c1', 'success': False,
+              'error': {'code': 'denied', 'message': 'Permission to run this tool was denied'}}})
+    emit({'type': 'assistant.message', 'data': {'content': '', 'model': 'copilot-reported', 'toolRequests': [{}]}})
+    emit({'type': 'assistant.message', 'data': {'content': answer, 'model': 'copilot-reported',
+                                                 'phase': 'final_answer', 'toolRequests': []}})
+    emit({'type': 'result', 'sessionId': None if case == 'no_session' else sid, 'exitCode': 0,
+          'usage': {'premiumRequests': 1}})
+elif opencode:
+    # The same event shapes OpenCode v2.6.1 printed (see tests/fixtures/opencode-*.jsonl).
+    sid = None if session is None else 'ses_' + session.replace('-', '')[:20]
+    if '--session' in argv and case != 'wrong_session':
+        sid = argv[argv.index('--session') + 1]
+    if case == 'turn_failed':
+        emit({'type': 'error', 'timestamp': 1, 'sessionID': sid,
+              'error': {'type': 'provider.quota', 'message': 'quota exhausted'}})
+        sys.exit(1)
+    emit({'type': 'step_start', 'sessionID': sid, 'part': {'type': 'step-start'}})
+    if case == 'tool_steps':
+        emit({'type': 'tool_use', 'sessionID': sid, 'part': {'type': 'tool', 'tool': 'read',
+              'state': {'status': 'completed', 'input': {'path': 'a'}, 'output': 'x'}}})
+        emit({'type': 'tool_use', 'sessionID': sid, 'part': {'type': 'tool', 'tool': 'write',
+              'state': {'status': 'error', 'input': {'path': 'b'}, 'error': 'Permission denied: edit'}}})
+    emit({'type': 'text', 'sessionID': sid, 'part': {'type': 'text', 'text': answer}})
+    emit({'type': 'step_finish', 'sessionID': sid,
+          'part': {'type': 'step-finish', 'reason': 'stop', 'tokens': {'input': 10, 'output': 5}}})
 elif gemini:
     emit({'event': 'init', 'conversation_id': session, 'init': {'model': 'gemini-reported'}})
     if case == 'tool_steps':
@@ -204,6 +251,250 @@ class AskTests(unittest.TestCase):
         self.assertIs(result["ok"], False)
         self.assertFalse(self.invocation.exists(), "the fake CLI was started")
         self.assertIn(message, result["error"])
+
+    def test_agent_name_runs_its_seat_with_its_model(self):
+        self.configure(agents={"codex-deep": {"seat": "codex", "model": "gpt-6-astra", "effort": "high"}})
+        code, result = self.invoke("codex-deep")
+        self.assert_answer(code, result)
+        argv = self.invocation_record()["argv"]
+        self.assertEqual(option_values(argv, "-m"), ["gpt-6-astra"])
+        self.assertEqual((result["seat"], result["agent"], result["family"]), ("codex", "codex-deep", "codex"))
+        self.assertEqual(self.meta(result)["agent"], "codex-deep")
+
+    def test_same_family_is_by_family(self):
+        self.configure(agents={"opus": {"seat": "claude", "model": "opus"}})
+        code, result = self.invoke("opus", extra=["--host", "claude"])
+        self.assert_answer(code, result)
+        self.assertIs(result["same_family"], True)
+        code, result = self.invoke("opus", extra=["--host", "codex"])
+        self.assert_answer(code, result)
+        self.assertIs(result["same_family"], False)
+
+    def test_the_copilot_seat_never_writes_and_the_new_seat_names_are_aliased(self):
+        self.configure(agents={"copilot-std": {"seat": "copilot"}})
+        for name in ("copilot", "gh-copilot", "copilot-std"):
+            with self.subTest(name=name):
+                code, result = self.invoke(name, extra=["--write", "auto"])
+                self.assert_refused(code, result, "only gives opinions")
+        self.assertEqual(ask.ALIASES["oc"], "opencode")
+        for loose in ("qwen", "deepseek", "kimi"):
+            self.assertNotIn(loose, ask.ALIASES)       # an alias would hide a missing agent
+        self.assertEqual(ask.ALLOW["opencode"], set())
+
+    def opencode_config(self, rec):
+        return json.loads(Path(rec["env_config"]).read_text(encoding="utf-8"))
+
+    def test_opencode_read_round_is_locked_down(self):
+        code, result = self.invoke("opencode", extra=["--model", "openrouter/qwen/qwen4-max"])
+        self.assert_answer(code, result)
+        rec = self.invocation_record()
+        argv = rec["argv"]
+        self.assertEqual(argv[:2], ["run", "--standalone"])
+        self.assertEqual(argv[argv.index("--agent") + 1], "council-review")
+        self.assertEqual(option_values(argv, "-m"), ["openrouter/qwen/qwen4-max"])
+        self.assertNotIn("--auto", argv)
+        self.assertEqual(Path(argv[argv.index("--file") + 1]).read_text(encoding="utf-8"), BRIEF)
+        cfg = self.opencode_config(rec)
+        self.assertNotIn("council-build", cfg["agents"])
+        self.assertEqual(rec["env_project_config_off"], "1")
+        self.assertEqual(rec["cwd"], str(self.project))
+        self.assertEqual(result["family"], "qwen")
+        self.assertTrue(result["can_continue"])
+        self.assertEqual(result["verdict"], "APPROVED")
+        self.assertEqual(result["model"], "openrouter/qwen/qwen4-max")
+        self.assertEqual(result["usage"], {"input": 10, "output": 5})
+        read_rules = {(r["action"], r["resource"], r["effect"])
+                      for r in cfg["agents"]["council-review"]["permissions"]}
+        self.assertIn(("external_directory", fwd_path(self.project) + "/**", "allow"), read_rules)
+        self.assertIn(("edit", "*", "deny"), read_rules)
+
+    def test_opencode_write_round_uses_the_build_agent_and_its_folder(self):
+        code, result = self.invoke("opencode", extra=["--write", "auto"])
+        self.assert_answer(code, result)
+        rec = self.invocation_record()
+        argv = rec["argv"]
+        self.assertEqual(argv[argv.index("--agent") + 1], "council-build")
+        self.assertEqual(rec["cwd"], str(Path(result["write_dir"]).resolve()))
+        self.assertEqual(result["writable_area"], result["write_dir"])
+        order = [(r["action"], r["resource"], r["effect"])
+                 for r in self.opencode_config(rec)["agents"]["council-build"]["permissions"]]
+        # started in its write folder: relative edits allowed, then the project it may only read is denied
+        allow = order.index(("edit", "**", "allow"))
+        self.assertGreater(order.index(("edit", fwd_path(self.project) + "/**", "deny")), allow)
+        self.assertIn(("shell", "*", "deny"), order)
+
+    def test_opencode_write_round_refuses_a_folder_with_a_symlink_leading_out(self):
+        write = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, write, True)
+        (write / "out").symlink_to(self.project)
+        code, result = self.invoke("opencode", extra=["--write", str(write)])
+        self.assertEqual((code, result["ok"]), (2, False))       # refused before the guest started
+        self.assertIn("symlinks that lead outside", result["error"])
+        self.assertFalse(self.invocation.exists())
+
+    def test_opencode_follow_up_continues_the_same_session(self):
+        code, first = self.invoke("opencode")
+        self.assert_answer(code, first)
+        code, second = self.invoke("opencode", extra=["--run-dir", first["run_dir"]])
+        self.assert_answer(code, second)
+        argv = self.invocation_record()["argv"]
+        self.assertEqual(argv[argv.index("--session") + 1], self.meta(first)["session_id"])
+        self.assertRegex(self.meta(first)["session_id"], r"^ses_")
+        self.assertEqual(second["round"], 2)
+
+    def test_opencode_failure_is_reported(self):
+        code, result = self.invoke("opencode", case="turn_failed")
+        self.assert_failure(code, result)
+        self.assertIn("quota", result["error"])
+
+    def test_opencode_refused_calls_are_a_warning_and_the_model_is_the_one_asked_for(self):
+        code, result = self.invoke("opencode", case="tool_steps", extra=["--model", "openrouter/z-ai/glm-5.4"])
+        self.assert_answer(code, result)
+        self.assertIn("1 tool call(s) were refused", result["warning"])
+        self.assertEqual(result["model_source"], "requested")
+
+    def test_opencode_session_mismatch_blocks_the_follow_up(self):
+        code, first = self.invoke("opencode")
+        self.assert_answer(code, first)
+        code, second = self.invoke("opencode", case="wrong_session", extra=["--run-dir", first["run_dir"]])
+        self.assertIsNone(second["verdict"])
+        self.assertFalse(second["can_continue"])
+        self.assertIn("did not confirm the conversation", second["warning"])
+
+    def test_opencode_family_follows_the_model_not_the_seat(self):
+        # An OpenCode agent on an OpenAI model is the codex family: a second look for a Codex host.
+        self.configure(agents={"oc-gpt": {"seat": "opencode", "model": "openrouter/openai/gpt-6"},
+                               "oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"},
+                               "oc-lie": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4",
+                                          "family": "kimi"}})
+        # oc-lie: a model with a known vendor decides the family, so the roster's "kimi" is ignored.
+        for agent, host, family, same in (("oc-gpt", "codex", "codex", True), ("oc-gpt", "claude", "codex", False),
+                                          ("oc-glm", "codex", "glm", False), ("oc-lie", "codex", "glm", False)):
+            with self.subTest(agent=agent, host=host):
+                code, result = self.invoke(agent, extra=["--host", host])
+                self.assert_answer(code, result)
+                self.assertEqual((result["family"], result["same_family"]), (family, same))
+        # overriding the model on the command line re-derives the family, so it cannot be dodged
+        code, result = self.invoke("oc-glm", extra=["--host", "codex", "--model", "openrouter/openai/gpt-6"])
+        self.assert_answer(code, result)
+        self.assertEqual((result["family"], result["same_family"]), ("codex", True))
+        code, result = self.invoke("opencode", extra=["--host", "codex", "--model", "openrouter/openai/gpt-6"])
+        self.assertEqual((result["family"], result["same_family"]), ("codex", True))
+
+    def test_a_follow_up_cannot_switch_an_opencode_run_to_another_family(self):
+        self.configure(agents={"oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"}})
+        code, first = self.invoke("oc-glm")
+        self.assert_answer(code, first)
+        code, refused = self.invoke("oc-glm", extra=["--run-dir", first["run_dir"], "--model", "openrouter/openai/gpt-6"])
+        self.assertEqual(code, 2, refused)
+        self.assertIn("another family", refused["error"])
+        code, same = self.invoke("oc-glm", extra=["--run-dir", first["run_dir"], "--model", "openrouter/z-ai/glm-5.5"])
+        self.assert_answer(code, same)
+
+    def test_copilot_read_round_denies_every_change_and_blocks_child_processes(self):
+        self.configure(agents={"copilot-std": {"seat": "copilot", "family": "gemini"}})
+        code, result = self.invoke("copilot-std", extra=["--host", "claude"])
+        self.assert_answer(code, result)
+        rec = self.invocation_record()
+        argv = rec["argv"]
+        self.assertEqual(rec["env_no_spawn"], "0")
+        self.assertEqual(sorted(option_values(argv, "--deny-tool")), ["memory", "read(.env)", "read(.env.*)", "shell", "url", "write"])
+        self.assertEqual(option_values(argv, "--available-tools"), ["view", "glob", "rg"])
+        for bad in ("--allow-all", "--allow-all-tools", "--yolo", "--allow-all-paths", "--allow-tool"):
+            self.assertNotIn(bad, argv)
+        self.assertEqual(option_values(argv, "--max-ai-credits"), ["30"])
+        self.assertEqual(rec["cwd"], str(self.project))
+        self.assertEqual(Path(option_values(argv, "--add-dir")[-1]), Path(result["run_dir"]))
+        self.assertIn(str(Path(result["run_dir"]) / "r1-brief.md"), argv[argv.index("-p") + 1])
+        self.assertEqual((result["family"], result["model"], result["model_source"]),
+                         ("gemini", "copilot-reported", "reported by copilot"))
+        self.assertEqual(result["usage"]["premium_requests"], 1)
+        self.assertEqual(option_values(argv, "--session-id"), [self.meta(result)["session_id"]])
+        self.assertRegex(self.meta(result)["session_id"], r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+    def test_copilot_agent_credit_cap_comes_from_the_roster_with_copilots_own_minimum(self):
+        self.configure(agents={"cp-big": {"seat": "copilot", "max_credits": 75},
+                               "cp-small": {"seat": "copilot", "max_credits": 1}})
+        for agent, cap in (("cp-big", "75"), ("cp-small", "30")):
+            code, result = self.invoke(agent)
+            self.assert_answer(code, result)
+            self.assertEqual(option_values(self.invocation_record()["argv"], "--max-ai-credits"), [cap])
+
+    def test_copilot_follow_up_resumes_the_same_session_id(self):
+        code, first = self.invoke("copilot")
+        self.assert_answer(code, first)
+        code, second = self.invoke("copilot", extra=["--run-dir", first["run_dir"]])
+        self.assert_answer(code, second)
+        self.assertEqual(option_values(self.invocation_record()["argv"], "--session-id"),
+                         [self.meta(first)["session_id"]])
+        self.assertEqual(second["round"], 2)
+
+    def test_copilot_failure_and_unconfirmed_session_are_reported(self):
+        code, result = self.invoke("copilot", case="turn_failed")
+        self.assert_failure(code, result)
+        self.assertIn("quota", result["error"])
+        self.assertFalse(result["can_continue"])
+        code, first = self.invoke("copilot")
+        code, second = self.invoke("copilot", case="wrong_session", extra=["--run-dir", first["run_dir"]])
+        self.assertIsNone(second["verdict"])
+        self.assertIn("did not confirm the conversation", second["warning"])
+        code, third = self.invoke("copilot", case="tool_steps")
+        self.assertIn("1 tool call(s) were refused", third["warning"])
+
+    def test_the_connection_check_never_calls_opencode_or_copilot(self):
+        calls = []
+        real = ask.work
+
+        def spy(a):
+            calls.append(a.seat)
+            return real(a)
+        with patch.object(ask, "work", side_effect=spy), contextlib.redirect_stdout(io.StringIO()):
+            ask.main(["--check", "--host", "claude"])
+        self.assertEqual(sorted(calls), ["claude", "codex", "gemini"])
+
+    def test_consult_only_agent_cannot_write(self):
+        self.configure(agents={"rev": {"seat": "codex", "roles": ["consult"]}})
+        code, result = self.invoke("rev", extra=["--write", "auto"])
+        self.assert_refused(code, result, "not allowed to build")
+
+    def consult_only_run(self):
+        self.configure(agents={"rev": {"seat": "codex", "roles": ["consult"]}})
+        code, first = self.invoke("rev")
+        self.assert_answer(code, first)
+        self.assertEqual(self.meta(first)["roles"], ["consult"])
+        return first["run_dir"]
+
+    def test_consult_only_agent_cannot_gain_write_by_naming_its_seat_or_an_alias(self):
+        run = self.consult_only_run()
+        for name in ("codex", "openai", "gpt"):
+            with self.subTest(name=name):
+                code, result = self.invoke(name, extra=("--run-dir", run, "--write", "auto"))
+                self.assert_refused(code, result, "belongs to")
+
+    def test_consult_only_agent_cannot_gain_write_after_it_leaves_the_roster(self):
+        run = self.consult_only_run()
+        for roster in ({}, {"rev": "corrupt"}):
+            with self.subTest(roster=roster):
+                self.configure(agents=roster)
+                code, result = self.invoke(extra=("--run-dir", run, "--write", "auto"))
+                self.assert_refused(code, result, "not allowed to build")
+
+    def test_old_run_record_of_an_unknown_agent_fails_closed(self):
+        run = self.consult_only_run()
+        meta_path = Path(run) / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        del meta["roles"]
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.configure(agents={})
+        code, result = self.invoke(extra=("--run-dir", run, "--write", "auto"))
+        self.assert_refused(code, result, "not allowed to build")
+
+    def test_a_continued_agent_run_still_reads_under_its_own_name_or_none(self):
+        run = self.consult_only_run()
+        for name in ("rev", None):
+            with self.subTest(name=name):
+                code, result = self.invoke(name, extra=("--run-dir", run))
+                self.assert_answer(code, result)
 
     def test_windows_claude_login_flag_is_only_for_a_fresh_claude_review(self):
         flag = "--windows-claude-login"
