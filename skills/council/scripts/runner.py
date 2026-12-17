@@ -21,11 +21,13 @@ import tempfile
 import time
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import roster  # noqa: E402
 
-PROVIDERS = ("claude", "codex", "gemini")
+PROVIDERS = tuple(roster.SEATS)
 GUEST_PREFERENCE = ("gemini", "codex", "claude")
 # The Gemini family is reached through the Antigravity CLI, whose executable is `agy`.
-EXECUTABLE = {"claude": "claude", "codex": "codex", "gemini": "agy"}
+EXECUTABLE = {seat: info["exe"] for seat, info in roster.SEATS.items()}
 SEVERITIES = ("high", "medium", "low")
 REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False,

@@ -48,7 +48,6 @@ ALIASES = {
     "gemini": "gemini", "agy": "gemini", "antigravity": "gemini", "google": "gemini", "neon": "gemini",
     "claude": "claude", "anthropic": "claude", "fable": "claude", "opus": "claude", "sonnet": "claude",
 }
-EXE = {"codex": "codex", "gemini": "agy", "claude": "claude"}
 # What --allow accepts, per seat. Anything else is refused rather than passed through.
 ALLOW = {
     "codex": set(),
@@ -61,6 +60,8 @@ WINDOWS = os.name == "nt"
 # saved choices and the Codex MCP listing. Reusing it keeps the two scripts from drifting apart.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as plan_runner  # noqa: E402
+
+EXE = {seat: info["exe"] for seat, info in plan_runner.roster.SEATS.items()}
 
 
 class Fail(Exception):
@@ -921,7 +922,7 @@ def work(a):
             "room": meta["room"], "user_notes": None if a.standalone else (take_notes(meta["room"]) or None)}
 
 
-NAMES = {"claude": "Claude Code", "codex": "Codex", "gemini": "Antigravity (Gemini)"}
+NAMES = {seat: info["name"] for seat, info in plan_runner.roster.SEATS.items()}
 
 
 def check(a, parse):
