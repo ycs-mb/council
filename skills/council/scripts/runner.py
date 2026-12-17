@@ -23,6 +23,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import roster  # noqa: E402
+import seats_new  # noqa: E402
 
 PROVIDERS = tuple(roster.SEATS)
 # Seats that can host a session and be the default guest. OpenCode and Copilot are guests only, and
@@ -53,6 +54,27 @@ REVIEW_SCHEMA = {
 
 class RunError(Exception):
     pass
+
+
+class InvalidReview(RunError):
+    """A guest answered, but not with a usable review. `session` lets the caller ask once more."""
+
+    def __init__(self, message, session=None):
+        super().__init__(message)
+        self.session = session
+
+
+def valid_session(provider: str, session) -> bool:
+    """Each CLI names its conversations its own way: UUIDs, except OpenCode's ses_ ids."""
+    if not isinstance(session, str):
+        return False
+    if provider == "opencode":
+        return re.fullmatch(r"ses_[A-Za-z0-9]+", session) is not None
+    try:
+        uuid.UUID(session)
+    except ValueError:
+        return False
+    return True
 
 
 def digest(data: bytes) -> str:
@@ -388,8 +410,20 @@ def gemini_settings(repo: Path, run_dir: Path) -> dict:
 
 
 def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
-            session=None, mcp_off=(), connectors=False, repo: Path | None = None) -> list[str]:
+            session=None, mcp_off=(), connectors=False, repo: Path | None = None,
+            max_credits=None, brief: str = "prompt.txt") -> list[str]:
     review = mode != "build"
+    if provider == "opencode":
+        if not review:
+            raise RunError("OpenCode builds go through the hand-off level (ask.py --write), not this runner.")
+        return seats_new.opencode_args(model=model, agent="council-review", brief=str(run_dir / brief),
+                                       session=session)
+    if provider == "copilot":
+        if not review:
+            raise RunError("Copilot only gives opinions; it never builds.")
+        return seats_new.copilot_args(model=model, brief=str(run_dir / brief), run_dir=str(run_dir),
+                                      repo=str(repo), read_dirs=[], session=session or str(uuid.uuid4()),
+                                      max_credits=max_credits)
     if provider == "gemini":
         if not review:
             raise RunError("Gemini cannot be a delegated builder through this runner: inside a checkout "
@@ -449,6 +483,15 @@ def command(provider: str, mode: str, run_dir: Path, model=None, effort=None,
     if effort:
         args += ["--effort", effort]
     return args
+
+
+def guest_env(provider: str, run_dir: Path) -> dict | None:
+    """The environment that points each new seat at its per-run limits."""
+    if provider == "opencode":
+        return {**os.environ, **seats_new.opencode_env(run_dir / "opencode.json")}
+    if provider == "copilot":
+        return {**os.environ, **seats_new.COPILOT_ENV}
+    return None
 
 
 def execute(argv: list[str], prompt: str, repo: Path, run_dir: Path, timeout: int, *, child_env=None) -> int:
@@ -556,6 +599,19 @@ def parse_result(provider: str, mode: str, run_dir: Path, expected_session=None)
                     "tools_used": tools,
                     "refused_tool_calls": sum(1 for step in steps if step.get("tool_name")
                                               and step.get("state") == "ERROR")}
+    elif provider in ("opencode", "copilot"):
+        if mode == "build":
+            raise RunError(f"{provider} does not build through this runner.")
+        got = (seats_new.parse_opencode if provider == "opencode" else seats_new.parse_copilot)(stdout)
+        if got["error"]:
+            raise RunError(f"{provider} did not finish successfully: {got['error']}")
+        session = got["session_id"]
+        try:
+            value = seats_new.extract_review(got["text"])
+        except ValueError:
+            raise InvalidReview("No structured review in the reply.", session) from None
+        metadata = {"usage": got["usage"], "observed_models": [got["model"]] if got["model"] else [],
+                    "tools_used": got["tools_used"], "refused_tool_calls": got["refused_tool_calls"]}
     else:
         envelope = json.loads(stdout)
         # Some CLI versions emit an array of init/assistant/result events for JSON.
@@ -574,14 +630,18 @@ def parse_result(provider: str, mode: str, run_dir: Path, expected_session=None)
                     "observed_models": list(envelope.get("modelUsage", {})),
                     "permission_denials": envelope.get("permission_denials", []),
                     "total_cost_usd": envelope.get("total_cost_usd")}
-    try:
-        uuid.UUID(session)
-    except (ValueError, TypeError, AttributeError) as exc:
-        raise RunError("CLI did not return a valid session UUID.") from exc
+    if not valid_session(provider, session):
+        raise RunError("CLI did not return a valid session id." if provider == "opencode"
+                       else "CLI did not return a valid session UUID.")
     if expected_session and session != expected_session:
         raise RunError("CLI resumed a different session; refusing its result.")
     if mode != "build":
-        value = validate_review(value)
+        try:
+            value = validate_review(value)
+        except RunError as exc:
+            if provider in ("opencode", "copilot"):
+                raise InvalidReview(str(exc), session) from None
+            raise
     elif not isinstance(value, str) or not value.strip():
         raise RunError("Build report is empty.")
     return {"session_id": session, "response": value, **metadata}
@@ -605,10 +665,8 @@ def previous_record(path: Path, repo: Path, plan: Path, provider: str, mode: str
                           "requested_effort": effort, "status": "completed"}.items():
         if record.get(key) != expected:
             raise RunError(f"Resume {key} does not match this run. Start fresh instead.")
-    try:
-        uuid.UUID(record["session_id"])
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise RunError("Resume record has no valid session UUID.") from exc
+    if not valid_session(provider, record.get("session_id")):
+        raise RunError("Resume record has no valid session id.")
     return record
 
 
@@ -663,11 +721,19 @@ def run(args) -> int:
     if args.mode == "build" and provider == "gemini":
         raise RunError("Gemini cannot be a delegated builder through this runner. Let the host or "
                        "another provider build, or use the hand-off level (ask.py).")
+    if args.mode == "build" and provider == "opencode":
+        raise RunError("OpenCode builds go through the hand-off level (ask.py --write), not this runner.")
+    if args.mode == "build" and provider == "copilot":
+        raise RunError("Copilot only gives opinions; it never builds.")
+    if args.mode in ("review", "inspect") and profile["family"] == "unknown":
+        # --provider reaches here without passing the role checks, which compare families.
+        raise RunError(f"'{agent}' runs many model families and none is set for it. Use an agent with a "
+                       "model (or a family) so its family is known.")
     # Record the roles this call actually used, not only the defaults.
     if args.mode in ("review", "inspect"):
         roles["reviewer" if args.mode == "review" else "inspector"] = agent
     if args.timeout is None:
-        args.timeout = 1500 if provider == "gemini" else 600
+        args.timeout = 1500 if provider in ("gemini", "opencode") else 600
     # Bind approval and the dispatched work order to the same captured bytes.
     plan_body = plan.read_bytes()
     if args.mode == "check":
@@ -755,6 +821,10 @@ def run(args) -> int:
             prompt += json.dumps(before, ensure_ascii=False) + "\nTRACKED DIFF:\n" + diff
         if args.feedback:
             prompt += "\nHOST DISPOSITIONS / FIX REQUEST:\n" + Path(args.feedback).read_text(encoding="utf-8")
+        if provider in ("opencode", "copilot"):
+            # No schema flag on these CLIs: the JSON is taken from the reply text and checked here.
+            prompt += ("\nReturn only one JSON object with exactly these keys: verdict, summary, findings, "
+                       "coverage, limitations. It must match this schema:\n" + json.dumps(REVIEW_SCHEMA) + "\n")
         (run_dir / "prompt.txt").write_text(prompt, encoding="utf-8", newline="")
         prefix = cli_prefix(provider, args.cli)
         version = subprocess.run(prefix + ["--version"], capture_output=True, timeout=30)
@@ -768,18 +838,43 @@ def run(args) -> int:
         if provider == "gemini":
             save(run_dir / "gemini-settings.json", gemini_settings(repo, run_dir))
             prompt = ""  # delivered as prompt.txt; nothing goes to the child's stdin
-        argv = prefix + command(provider, args.mode, run_dir, args.model, args.effort,
-                                previous["session_id"] if previous else None, mcp_off, connectors, repo)
+        if provider == "opencode":
+            save(run_dir / "opencode.json", seats_new.opencode_config([str(repo), str(run_dir)], None,
+                                                                       workdir=str(repo)))
+        if provider in ("opencode", "copilot"):
+            prompt = ""  # attached or read from prompt.txt; nothing goes to the child's stdin
+        # Copilot takes a conversation id from us, and echoes it: that is how a resume is confirmed.
+        session = previous["session_id"] if previous else (str(uuid.uuid4()) if provider == "copilot" else None)
+        guest = dict(mcp_off=mcp_off, connectors=connectors, repo=repo, max_credits=profile["max_credits"])
+        argv = prefix + command(provider, args.mode, run_dir, args.model, args.effort, session, **guest)
         save(run_dir / "command.json", argv)
         print(json.dumps({"provider": provider, "model": args.model or "CLI default (unresolved)",
                           "mode": args.mode, "artifacts": str(run_dir)}), flush=True)
-        code = execute(argv, prompt, repo, run_dir, args.timeout,
-                       child_env=provider_env(provider, prefix, config))
+        child_env = guest_env(provider, run_dir) or provider_env(provider, prefix, config)
+        code = execute(argv, prompt, repo, run_dir, args.timeout, child_env=child_env)
         record["exit_code"] = code
         if code:
             raise RunError(f"{provider} exited {code}; inspect stdout.txt and stderr.txt.")
-        record.update(parse_result(provider, args.mode, run_dir,
-                                   previous["session_id"] if previous else None))
+        try:
+            parsed = parse_result(provider, args.mode, run_dir, session)
+        except InvalidReview as bad:
+            if not bad.session:
+                raise
+            # One retry, in the same conversation, telling the guest what was wrong with its reply.
+            for name in ("stdout", "stderr"):
+                (run_dir / f"{name}.txt").replace(run_dir / f"{name}-1.txt")
+            (run_dir / "retry.txt").write_text(
+                f"Your reply was not a valid review: {bad} Reply with only the JSON object.\n", encoding="utf-8")
+            argv = prefix + command(provider, args.mode, run_dir, args.model, args.effort, bad.session,
+                                    brief="retry.txt", **guest)
+            save(run_dir / "command-retry.json", argv)
+            record.update(retried=True, first_error=str(bad))
+            code = execute(argv, "", repo, run_dir, args.timeout, child_env=child_env)
+            record["exit_code"] = code
+            if code:
+                raise RunError(f"{provider} exited {code} on the retry; inspect stdout.txt and stderr.txt.") from None
+            parsed = parse_result(provider, args.mode, run_dir, bad.session)
+        record.update(parsed)
         if digest(plan.read_bytes()) != record["plan_sha256"]:
             raise RunError("Plan changed during the run; result cannot approve the current plan.")
         if before and snapshot(repo, args.base)["sha256"] != before["sha256"]:
