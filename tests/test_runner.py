@@ -734,7 +734,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(seen["spawn"], "0")
         argv = seen["argv"]
         self.assertEqual(sorted(argv[i + 1] for i, x in enumerate(argv) if x == "--deny-tool"),
-                         ["memory", "shell", "write"])
+                         ["memory", "read(.env)", "read(.env.*)", "shell", "url", "write"])
         self.assertEqual(argv[argv.index("--max-ai-credits") + 1], "40")
         self.assertEqual(argv[argv.index("--model") + 1], "kimi-pro")
         self.assertEqual(record["session_id"], argv[argv.index("--session-id") + 1])
@@ -1138,9 +1138,12 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(set(report["seats"]), set(runner.PROVIDERS))
         self.assertTrue(all(seat["installed"] and seat["version"] == "fake-cli 1.0"
                             for seat in report["seats"].values()))
-        # Copilot has no cheap local sign-in check: unknown, not a guess.
-        self.assertTrue(all(seat["signed_in"] for name, seat in report["seats"].items() if name != "copilot"))
+        # Copilot and OpenCode have no reliable local sign-in check: unknown, not a guess.
+        # (`opencode auth list` exits 0 with no credentials at all.)
+        self.assertTrue(all(seat["signed_in"] for name, seat in report["seats"].items()
+                            if name not in ("copilot", "opencode")))
         self.assertIsNone(report["seats"]["copilot"]["signed_in"])
+        self.assertIsNone(report["seats"]["opencode"]["signed_in"])
         self.assertEqual((report["needs_setup"], report["suggested_default_guest"]), (True, "gemini"))
         self.assertEqual(report["usable_guests"], ["gemini", "codex"])
         code, output, _ = self.run_main("seats", "--host", "claude", env={"FAKE_SIGNED_OUT": "1"})

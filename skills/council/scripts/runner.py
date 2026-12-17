@@ -328,6 +328,14 @@ def snapshot(repo: Path, base: str) -> dict:
     return value
 
 
+def review_passes(value) -> bool:
+    try:
+        validate_review(value)
+    except RunError:
+        return False
+    return True
+
+
 def validate_review(value) -> dict:
     if not isinstance(value, dict) or set(value) != set(REVIEW_SCHEMA["required"]):
         raise RunError("Review must contain exactly verdict, summary, findings, coverage and limitations.")
@@ -607,7 +615,7 @@ def parse_result(provider: str, mode: str, run_dir: Path, expected_session=None)
             raise RunError(f"{provider} did not finish successfully: {got['error']}")
         session = got["session_id"]
         try:
-            value = seats_new.extract_review(got["text"])
+            value = seats_new.extract_review(got["text"], valid=review_passes)
         except ValueError:
             raise InvalidReview("No structured review in the reply.", session) from None
         metadata = {"usage": got["usage"], "observed_models": [got["model"]] if got["model"] else [],
@@ -911,7 +919,7 @@ def run(args) -> int:
 
 # None: the CLI has no cheap local sign-in check, so the answer is "unknown" rather than a guess.
 SIGN_IN_CHECK = {"codex": ["login", "status"], "claude": ["auth", "status"], "gemini": ["models"],
-                 "opencode": ["auth", "list"], "copilot": None}
+                 "opencode": None, "copilot": None}   # `opencode auth list` exits 0 with no credentials
 
 
 def windows_claude_candidate(prefix: list[str]) -> bool:

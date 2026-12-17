@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import shutil
 import os
 from pathlib import Path
 import subprocess
@@ -322,6 +323,15 @@ class AskTests(unittest.TestCase):
         self.assertGreater(order.index(("edit", fwd_path(self.project) + "/**", "deny")), allow)
         self.assertIn(("shell", "*", "deny"), order)
 
+    def test_opencode_write_round_refuses_a_folder_with_a_symlink_leading_out(self):
+        write = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, write, True)
+        (write / "out").symlink_to(self.project)
+        code, result = self.invoke("opencode", extra=["--write", str(write)])
+        self.assertEqual((code, result["ok"]), (2, False))       # refused before the guest started
+        self.assertIn("symlinks that lead outside", result["error"])
+        self.assertFalse(self.invocation.exists())
+
     def test_opencode_follow_up_continues_the_same_session(self):
         code, first = self.invoke("opencode")
         self.assert_answer(code, first)
@@ -388,7 +398,8 @@ class AskTests(unittest.TestCase):
         rec = self.invocation_record()
         argv = rec["argv"]
         self.assertEqual(rec["env_no_spawn"], "0")
-        self.assertEqual(sorted(option_values(argv, "--deny-tool")), ["memory", "shell", "write"])
+        self.assertEqual(sorted(option_values(argv, "--deny-tool")), ["memory", "read(.env)", "read(.env.*)", "shell", "url", "write"])
+        self.assertEqual(option_values(argv, "--available-tools"), ["view", "glob", "rg"])
         for bad in ("--allow-all", "--allow-all-tools", "--yolo", "--allow-all-paths", "--allow-tool"):
             self.assertNotIn(bad, argv)
         self.assertEqual(option_values(argv, "--max-ai-credits"), ["30"])

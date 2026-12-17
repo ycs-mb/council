@@ -646,6 +646,12 @@ def opencode_round(a, meta, n, files):
     read_dirs = list(dict.fromkeys([meta["cwd"]] + meta.get("read_dirs", []) + meta.get("write_dirs", [])
                                    + [fwd(run_dir)]))
     cwd = fwd(a.write) if a.write else meta["cwd"]
+    if a.write:
+        # OpenCode's edit rules match the path asked for, not where a symlink leads.
+        escapes = seats_new.escaping_symlinks(fwd(a.write))
+        if escapes:
+            raise Fail(f"the write folder has symlinks that lead outside it ({', '.join(escapes[:5])}); "
+                       "an OpenCode builder could write through them. Remove them or use another folder.")
     config_path = run_dir / f"r{n}-opencode.json"
     config_path.write_text(json.dumps(seats_new.opencode_config(read_dirs, a.write and fwd(a.write), workdir=cwd),
                                       indent=1), encoding="utf-8")
