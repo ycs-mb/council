@@ -40,6 +40,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -668,7 +669,31 @@ def opencode_round(a, meta, n, files):
     return out
 
 
-ROUND = {"codex": codex_round, "gemini": gemini_round, "claude": claude_round, "opencode": opencode_round}
+# ---------------------------------------------------------------- copilot
+def copilot_round(a, meta, n, files):
+    """Consult only. A new conversation takes a UUID chosen here; the same --session-id resumes it."""
+    prefix = seat_command("copilot")
+    model = a.model or meta.get("model")
+    cmd = prefix + seats_new.copilot_args(
+        model=model, brief=fwd(files["brief"]), run_dir=fwd(meta["run_dir"]), repo=meta["cwd"],
+        read_dirs=list(dict.fromkeys(meta.get("read_dirs", []) + meta.get("write_dirs", []))),
+        session=meta.get("session_id") or str(uuid.uuid4()), max_credits=meta.get("max_credits"))
+    env = {**os.environ, **seats_new.COPILOT_ENV}
+    code, problem, secs = run(cmd, meta["cwd"], None, files["events"], files["stderr"], a.timeout, child_env=env)
+    got = seats_new.parse_copilot(files["events"].read_text(encoding="utf-8", errors="replace"))
+    if got["text"].strip():
+        files["answer"].write_text(got["text"], encoding="utf-8")       # kept as partial_answer on failure
+    out = {"code": code, "problem": problem or got["error"], "seconds": secs,
+           "session_id": got["session_id"], "model": got["model"] or model, "effort": None,
+           "requested_model": model, "model_source": "reported by copilot" if got["model"] else "requested",
+           "usage": got["usage"], "tools_used": got["tools_used"]}
+    if got["refused_tool_calls"]:
+        out["warning"] = f"{got['refused_tool_calls']} tool call(s) were refused by the round's permissions"
+    return out
+
+
+ROUND = {"codex": codex_round, "gemini": gemini_round, "claude": claude_round, "opencode": opencode_round,
+         "copilot": copilot_round}
 
 
 # ---------------------------------------------------------------- main
@@ -818,7 +843,7 @@ def work(a):
             model = a.model or (profile or {}).get("model") or d.get("model")
             meta = {"seat": seat, "host": a.host, "run_dir": str(run_dir), "cwd": fwd(cwd),
                     "read_dirs": [fwd(x) for x in a.read], "write_dirs": [], "session_id": None,
-                    "agent": (profile or {}).get("agent"),
+                    "agent": (profile or {}).get("agent"), "max_credits": (profile or {}).get("max_credits"),
                     "roles": list(profile["roles"]) if profile else list(plan_runner.roster.ROLES),
                     "family": guest_family(profile, seat, model),
                     "model": model,

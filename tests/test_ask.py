@@ -60,12 +60,14 @@ if argv in (['--version'], ['login', 'status'], ['auth', 'status'], ['auth', 'li
 
 codex = argv[:1] == ['exec']
 opencode = argv[:1] == ['run']
+copilot = '--no-ask-user' in argv
 gemini = '--output-format' in argv and argv[argv.index('--output-format') + 1] == 'stream-json'
 invocation.write_text(json.dumps({
-    'argv': argv, 'cwd': os.getcwd(), 'brief': None if (gemini or opencode) else sys.stdin.read(),
+    'argv': argv, 'cwd': os.getcwd(), 'brief': None if (gemini or opencode or copilot) else sys.stdin.read(),
     'guest': os.environ.get('COUNCIL_GUEST'),
     'env_config': os.environ.get('OPENCODE_CONFIG'),
     'env_project_config_off': os.environ.get('OPENCODE_DISABLE_PROJECT_CONFIG'),
+    'env_no_spawn': os.environ.get('COPILOT_ALLOW_PROCESS_SPAWN'),
 }), encoding='utf-8')
 case = os.environ['FAKE_CASE']
 if case == 'timeout':
@@ -92,6 +94,25 @@ if codex:
         emit({'type': 'turn.failed', 'error': {'message': 'quota exhausted'}})
     elif case != 'incomplete':
         emit({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}})
+elif copilot:
+    # The same event shapes Copilot CLI 1.0.128 printed (see tests/fixtures/copilot-*.jsonl).
+    sid = argv[argv.index('--session-id') + 1]
+    if case == 'wrong_session':
+        sid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    emit({'type': 'session.start', 'data': {'sessionId': sid, 'selectedModel': 'auto'}})
+    if case == 'turn_failed':
+        emit({'type': 'session.error', 'data': {'errorType': 'query', 'message': 'quota exhausted'}})
+        emit({'type': 'result', 'sessionId': sid, 'exitCode': 1, 'usage': {'premiumRequests': 0}})
+        sys.exit(1)
+    if case == 'tool_steps':
+        emit({'type': 'tool.execution_start', 'data': {'toolCallId': 'c1', 'toolName': 'bash'}})
+        emit({'type': 'tool.execution_complete', 'data': {'toolCallId': 'c1', 'success': False,
+              'error': {'code': 'denied', 'message': 'Permission to run this tool was denied'}}})
+    emit({'type': 'assistant.message', 'data': {'content': '', 'model': 'copilot-reported', 'toolRequests': [{}]}})
+    emit({'type': 'assistant.message', 'data': {'content': answer, 'model': 'copilot-reported',
+                                                 'phase': 'final_answer', 'toolRequests': []}})
+    emit({'type': 'result', 'sessionId': None if case == 'no_session' else sid, 'exitCode': 0,
+          'usage': {'premiumRequests': 1}})
 elif opencode:
     # The same event shapes OpenCode v2.6.1 printed (see tests/fixtures/opencode-*.jsonl).
     sid = None if session is None else 'ses_' + session.replace('-', '')[:20]
@@ -358,6 +379,55 @@ class AskTests(unittest.TestCase):
         self.assertIn("another family", refused["error"])
         code, same = self.invoke("oc-glm", extra=["--run-dir", first["run_dir"], "--model", "openrouter/z-ai/glm-5.5"])
         self.assert_answer(code, same)
+
+    def test_copilot_read_round_denies_every_change_and_blocks_child_processes(self):
+        self.configure(agents={"copilot-std": {"seat": "copilot", "family": "gemini"}})
+        code, result = self.invoke("copilot-std", extra=["--host", "claude"])
+        self.assert_answer(code, result)
+        rec = self.invocation_record()
+        argv = rec["argv"]
+        self.assertEqual(rec["env_no_spawn"], "0")
+        self.assertEqual(sorted(option_values(argv, "--deny-tool")), ["memory", "shell", "write"])
+        for bad in ("--allow-all", "--allow-all-tools", "--yolo", "--allow-all-paths", "--allow-tool"):
+            self.assertNotIn(bad, argv)
+        self.assertEqual(option_values(argv, "--max-ai-credits"), ["30"])
+        self.assertEqual(rec["cwd"], str(self.project))
+        self.assertEqual(Path(option_values(argv, "--add-dir")[-1]), Path(result["run_dir"]))
+        self.assertIn(str(Path(result["run_dir"]) / "r1-brief.md"), argv[argv.index("-p") + 1])
+        self.assertEqual((result["family"], result["model"], result["model_source"]),
+                         ("gemini", "copilot-reported", "reported by copilot"))
+        self.assertEqual(result["usage"]["premium_requests"], 1)
+        self.assertEqual(option_values(argv, "--session-id"), [self.meta(result)["session_id"]])
+        self.assertRegex(self.meta(result)["session_id"], r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+    def test_copilot_agent_credit_cap_comes_from_the_roster_with_copilots_own_minimum(self):
+        self.configure(agents={"cp-big": {"seat": "copilot", "max_credits": 75},
+                               "cp-small": {"seat": "copilot", "max_credits": 1}})
+        for agent, cap in (("cp-big", "75"), ("cp-small", "30")):
+            code, result = self.invoke(agent)
+            self.assert_answer(code, result)
+            self.assertEqual(option_values(self.invocation_record()["argv"], "--max-ai-credits"), [cap])
+
+    def test_copilot_follow_up_resumes_the_same_session_id(self):
+        code, first = self.invoke("copilot")
+        self.assert_answer(code, first)
+        code, second = self.invoke("copilot", extra=["--run-dir", first["run_dir"]])
+        self.assert_answer(code, second)
+        self.assertEqual(option_values(self.invocation_record()["argv"], "--session-id"),
+                         [self.meta(first)["session_id"]])
+        self.assertEqual(second["round"], 2)
+
+    def test_copilot_failure_and_unconfirmed_session_are_reported(self):
+        code, result = self.invoke("copilot", case="turn_failed")
+        self.assert_failure(code, result)
+        self.assertIn("quota", result["error"])
+        self.assertFalse(result["can_continue"])
+        code, first = self.invoke("copilot")
+        code, second = self.invoke("copilot", case="wrong_session", extra=["--run-dir", first["run_dir"]])
+        self.assertIsNone(second["verdict"])
+        self.assertIn("did not confirm the conversation", second["warning"])
+        code, third = self.invoke("copilot", case="tool_steps")
+        self.assertIn("1 tool call(s) were refused", third["warning"])
 
     def test_the_connection_check_never_calls_opencode_or_copilot(self):
         calls = []

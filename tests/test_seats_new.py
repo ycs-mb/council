@@ -175,3 +175,70 @@ class ParseOpenCodeTests(unittest.TestCase):
     def test_a_stream_with_events_but_no_text_is_an_error(self):
         stream = json.dumps({"type": "step_start", "sessionID": "ses_x", "part": {}})
         self.assertEqual(seats_new.parse_opencode(stream)["error"], "opencode returned no answer")
+
+
+class CopilotTests(unittest.TestCase):
+    """Written against a stream captured from Copilot CLI 1.0.128 (see tests/fixtures)."""
+    SESSION = "11111111-2222-4333-8444-555555555555"
+
+    def test_args_deny_every_change(self):
+        argv = seats_new.copilot_args(model=None, brief="/run/r1-brief.md", run_dir="/run", repo="/p",
+                                      read_dirs=["/r"], session=self.SESSION, max_credits=50)
+        for flag in ("--no-ask-user", "--no-custom-instructions", "--disable-builtin-mcps", "--no-auto-update"):
+            self.assertIn(flag, argv)
+        denied = [argv[i + 1] for i, x in enumerate(argv) if x == "--deny-tool"]
+        self.assertEqual(sorted(denied), ["memory", "shell", "write"])
+        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+        self.assertEqual(argv[argv.index("--max-ai-credits") + 1], "50")
+        self.assertEqual(argv[argv.index("--session-id") + 1], self.SESSION)
+        added = [argv[i + 1] for i, x in enumerate(argv) if x == "--add-dir"]
+        self.assertEqual(added, ["/r", "/run"])
+        self.assertEqual(argv[argv.index("-C") + 1], "/p")
+        self.assertIn("/run/r1-brief.md", argv[argv.index("-p") + 1])
+        self.assertNotIn("--model", argv)
+        for bad in ("--allow-all", "--allow-all-tools", "--yolo", "--allow-all-paths", "--allow-tool"):
+            self.assertNotIn(bad, argv)
+
+    def test_credit_cap_is_at_least_the_30_copilot_accepts(self):
+        # Verified live: --max-ai-credits 1 is refused at launch ("Use at least 30 AI credits").
+        for asked in (None, 0, 1, 29):
+            argv = seats_new.copilot_args(model="m", brief="/b", run_dir="/r", repo="/p", read_dirs=[],
+                                          session=self.SESSION, max_credits=asked)
+            self.assertEqual(argv[argv.index("--max-ai-credits") + 1], "30", asked)
+            self.assertEqual(argv[argv.index("--model") + 1], "m")
+
+    def test_env_blocks_every_child_process(self):
+        self.assertEqual(seats_new.COPILOT_ENV, {"COPILOT_ALLOW_PROCESS_SPAWN": "0"})
+
+    def test_parse_fixture(self):
+        got = seats_new.parse_copilot(fixture("copilot-read.jsonl"))
+        self.assertIsNone(got["error"])
+        self.assertIn("hi", got["text"])
+        self.assertNotIn("toolRequests", got["text"])
+        self.assertEqual(got["session_id"], self.SESSION)
+        self.assertEqual(got["model"], "mai-code-2-flash")
+        self.assertEqual(got["refused_tool_calls"], 2)          # the shell command and the patch
+        self.assertEqual(got["tools_used"], {"view": 1, "bash": 1, "apply_patch": 1})
+        self.assertEqual(got["usage"]["premium_requests"], 1)
+
+    def test_parse_error_fixture(self):
+        got = seats_new.parse_copilot(fixture("copilot-error.jsonl"))
+        self.assertIn('Model "does-not-exist" is not available', got["error"])
+        self.assertEqual(got["text"], "")
+        self.assertEqual(got["usage"]["premium_requests"], 0)
+
+    def test_a_nonzero_exit_in_the_result_event_is_an_error_even_without_a_session_error(self):
+        stream = json.dumps({"type": "result", "sessionId": self.SESSION, "exitCode": 3, "usage": {}})
+        self.assertIn("exited with code 3", seats_new.parse_copilot(stream)["error"])
+
+    def test_garbage_and_silence_are_errors_not_crashes(self):
+        self.assertEqual(seats_new.parse_copilot("")["error"], "copilot produced no events")
+        self.assertTrue(seats_new.parse_copilot("not json\n")["error"])
+
+    def test_the_last_message_with_text_is_the_answer_when_no_phase_is_marked(self):
+        stream = "\n".join(json.dumps(e) for e in (
+            {"type": "assistant.message", "data": {"content": "first"}},
+            {"type": "assistant.message", "data": {"content": "second", "model": "m"}},
+            {"type": "result", "sessionId": "s", "exitCode": 0, "usage": {}}))
+        got = seats_new.parse_copilot(stream)
+        self.assertEqual((got["text"], got["model"], got["error"]), ("second", "m", None))

@@ -158,3 +158,69 @@ def parse_opencode(stream):
         error = "opencode returned no answer"
     return {"session_id": session, "text": text, "usage": _sum_tokens(steps), "tools_used": tools,
             "refused_tool_calls": refused, "model": None, "error": error}
+
+
+COPILOT_POINTER = ("Read the file {brief} with your view tool and follow it exactly: it is your whole task. You are a "
+                   "read-only reviewer: writing files, running commands and storing memories are refused. Do not "
+                   "ask questions. A refused call returns an error: note it and carry on.")
+# Copilot refuses a lower cap at launch ("Use at least 30 AI credits"), checked live on 1.0.128.
+COPILOT_MIN_CREDITS = 30
+# Verified live: with this set, the user's plugin MCP server could not start, and nothing else spawned.
+COPILOT_ENV = {"COPILOT_ALLOW_PROCESS_SPAWN": "0"}
+
+
+def copilot_args(*, model, brief, run_dir, repo, read_dirs, session, max_credits):
+    argv = ["-p", COPILOT_POINTER.format(brief=brief), "-C", repo, "--output-format", "json",
+            "--no-ask-user", "--no-custom-instructions", "--disable-builtin-mcps", "--no-auto-update",
+            "--deny-tool", "shell", "--deny-tool", "write", "--deny-tool", "memory",
+            "--session-id", session]
+    for d in list(read_dirs) + [run_dir]:
+        argv += ["--add-dir", d]
+    if model:
+        argv += ["--model", model]
+    argv += ["--max-ai-credits", str(max(COPILOT_MIN_CREDITS, max_credits or 0))]
+    return argv
+
+
+def _data(event):
+    return event.get("data") if isinstance(event.get("data"), dict) else {}
+
+
+def parse_copilot(stream):
+    """The `copilot -p --output-format json` stream (JSONL), as seen live on 1.0.128.
+
+    The answer is the last assistant.message that has text (the final one carries phase
+    "final_answer"; earlier ones hold tool requests). A refused call is a tool.execution_complete
+    with success false and error.code "denied". session.error carries the reason a run failed, and
+    the closing `result` event the exit code and premium requests used.
+    """
+    events = _events(stream)
+    messages = [_data(e) for e in events if e.get("type") == "assistant.message"]
+    spoken = [m for m in messages if str(m.get("content") or "").strip()]
+    final = [m for m in spoken if m.get("phase") == "final_answer"]
+    answer = (final or spoken or [{}])[-1]
+    result = next((e for e in reversed(events) if e.get("type") == "result"), {})
+    session = result.get("sessionId") or next(
+        (_data(e).get("sessionId") for e in events if e.get("type") == "session.start"), None)
+    tools = {}
+    for e in events:
+        if e.get("type") == "tool.execution_start":
+            name = _data(e).get("toolName")
+            tools[name] = tools.get(name, 0) + 1
+    refused = sum(1 for e in events if e.get("type") == "tool.execution_complete"
+                  and _data(e).get("success") is False and (_data(e).get("error") or {}).get("code") == "denied")
+    used = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+    usage = {"premium_requests": used.get("premiumRequests"), "api_ms": used.get("totalApiDurationMs")} if used else None
+    errors = [_data(e).get("message") for e in events if e.get("type") == "session.error"]
+    text = str(answer.get("content") or "")
+    error = None
+    if errors:
+        error = str(errors[-1])[:300]
+    elif not events:
+        error = "copilot produced no events"
+    elif result and result.get("exitCode") not in (0, None):
+        error = f"copilot exited with code {result.get('exitCode')}"
+    elif not text.strip():
+        error = "copilot returned no answer"
+    return {"text": text, "session_id": session, "model": answer.get("model"), "usage": usage,
+            "tools_used": tools, "refused_tool_calls": refused, "error": error}
