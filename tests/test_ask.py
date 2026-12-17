@@ -357,8 +357,9 @@ class AskTests(unittest.TestCase):
                                "oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"},
                                "oc-lie": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4",
                                           "family": "kimi"}})
+        # oc-lie: a model with a known vendor decides the family, so the roster's "kimi" is ignored.
         for agent, host, family, same in (("oc-gpt", "codex", "codex", True), ("oc-gpt", "claude", "codex", False),
-                                          ("oc-glm", "codex", "glm", False), ("oc-lie", "codex", "kimi", False)):
+                                          ("oc-glm", "codex", "glm", False), ("oc-lie", "codex", "glm", False)):
             with self.subTest(agent=agent, host=host):
                 code, result = self.invoke(agent, extra=["--host", host])
                 self.assert_answer(code, result)
