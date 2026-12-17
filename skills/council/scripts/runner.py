@@ -25,6 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import roster  # noqa: E402
 
 PROVIDERS = tuple(roster.SEATS)
+# Seats that can host a session and be the default guest. OpenCode and Copilot are guests only, and
+# they are never picked automatically: they run many model families, so they are named as agents.
+HOSTS = ("claude", "codex", "gemini")
 GUEST_PREFERENCE = ("gemini", "codex", "claude")
 # The Gemini family is reached through the Antigravity CLI, whose executable is `agy`.
 EXECUTABLE = {seat: info["exe"] for seat, info in roster.SEATS.items()}
@@ -170,7 +173,7 @@ def saved_guest(config: dict, host: str | None) -> str | None:
     It may be the host's own family: someone with one subscription gets a fresh copy of the same
     tool, started with none of the conversation, as their second opinion.
     """
-    if host not in PROVIDERS:
+    if host not in HOSTS:
         return None
     guests = config.get("default_guest")
     if not isinstance(guests, dict) or host not in guests:
@@ -179,7 +182,7 @@ def saved_guest(config: dict, host: str | None) -> str | None:
                     host if host in working else None)
     guest = guests[host]
     explicit = config.get("seats") if isinstance(config.get("seats"), list) else None
-    if guest not in PROVIDERS or (explicit and guest not in explicit):
+    if guest not in HOSTS or (explicit and guest not in explicit):
         return None
     return guest
 
@@ -188,18 +191,23 @@ def resolve_roles(host: str, reviewer: str | None = None, builder: str | None = 
                   inspector: str | None = None, config: dict | None = None) -> dict:
     config = config or {}
 
-    def family(name: str) -> str:
+    def family(name: str, *, named: bool = False) -> str:
         try:
-            return roster.resolve(name, config)["family"]
+            found = roster.resolve(name, config)["family"]
         except KeyError:
             raise RunError(f"Unknown seat or agent '{name}'. `runner.py agents` lists them.") from None
+        if named and found == "unknown":
+            # "Whoever writes never grades" compares families, so an unknown one cannot take part.
+            raise RunError(f"'{name}' runs many model families and none is set for it. Use an agent with a "
+                           "model (or a family) so its family is known.")
+        return found
 
     def seat(name: str) -> str:
         return roster.resolve(name, config)["seat"]
 
     for named in (reviewer, builder, inspector):
         if named:
-            family(named)
+            family(named, named=True)
     seats = configured_seats(config, host)
     # One usable family can work in a separate session.
     same_family = saved_guest(config, host) == host
@@ -220,7 +228,8 @@ def resolve_roles(host: str, reviewer: str | None = None, builder: str | None = 
     if not inspector:
         # Whoever built it never grades it. Prefer a family that neither planned nor reviewed,
         # then one that is not the host, then any other seat.
-        others = [p for p in seats if family(p) != family(builder)]
+        # A seat whose family is unknown (a bare opencode or copilot) is never picked for you.
+        others = [p for p in seats if family(p) not in ("unknown", family(builder))]
         cold = [p for p in others if family(p) not in (family(host), family(reviewer))]
         inspector = next(iter(cold or [p for p in others if family(p) != family(host)] or others), None)
         if not inspector and same_family:
@@ -792,7 +801,9 @@ def run(args) -> int:
     return 0 if record["status"] == "completed" else 1
 
 
-SIGN_IN_CHECK = {"codex": ["login", "status"], "claude": ["auth", "status"], "gemini": ["models"]}
+# None: the CLI has no cheap local sign-in check, so the answer is "unknown" rather than a guess.
+SIGN_IN_CHECK = {"codex": ["login", "status"], "claude": ["auth", "status"], "gemini": ["models"],
+                 "opencode": ["auth", "list"], "copilot": None}
 
 
 def windows_claude_candidate(prefix: list[str]) -> bool:
@@ -879,6 +890,8 @@ def probe_seat(provider: str, *, windows_claude_login: bool | None = None, confi
                                  capture_output=True, timeout=20)
         text = version.stdout.decode("utf-8", errors="replace").strip()
         info["version"] = text.splitlines()[0] if version.returncode == 0 and text else None
+        if SIGN_IN_CHECK[provider] is None:
+            return info
         check = login_status(provider, prefix)
         env = provider_env(provider, prefix, config, windows_claude_login=windows_claude_login, status=check)
         if env is not None:
@@ -954,7 +967,7 @@ def save_setup(args) -> dict:
     # An earlier choice of seats stands unless --seats is given again.
     # Default seats: installed and not known to be signed out, so a dead seat is never routed to.
     seats = ([s.strip() for s in args.seats.split(",")] if args.seats else list(saved) if saved else
-             [p for p in PROVIDERS if installed(p) and not signed_out(p)])
+             [p for p in HOSTS if installed(p) and not signed_out(p)])
     if any(s not in PROVIDERS for s in seats):
         raise RunError("--seats takes a comma-separated list of: " + ", ".join(PROVIDERS))
     for needed in (args.host, guest):
@@ -1028,12 +1041,12 @@ def agents_report() -> dict:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup", "agents"))
-    parser.add_argument("--host", choices=PROVIDERS,
+    parser.add_argument("--host", choices=HOSTS,
                         help="Actual host of the user conversation; do not infer from installed binaries.")
     parser.add_argument("--builder", type=str.lower, help="Builder: a seat or an agent name.")
     parser.add_argument("--reviewer", type=str.lower, help="Plan reviewer (a seat or an agent name); default is the saved guest.")
     parser.add_argument("--inspector", type=str.lower, help="Final inspector (a seat or an agent name); never the builder.")
-    parser.add_argument("--default-guest", choices=PROVIDERS, help="setup: the outside agent to use by default.")
+    parser.add_argument("--default-guest", choices=HOSTS, help="setup: the outside agent to use by default.")
     parser.add_argument("--windows-claude-login", choices=("auto", "on", "off"),
                         help="setup: native Claude Code can use an existing Windows login when signed out (auto by default).")
     parser.add_argument("--build-connectors", choices=("on", "off"),

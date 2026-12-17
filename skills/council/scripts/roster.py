@@ -11,6 +11,8 @@ SEATS = {
     "claude": {"exe": "claude", "name": "Claude Code", "family": "claude"},
     "codex": {"exe": "codex", "name": "Codex", "family": "codex"},
     "gemini": {"exe": "agy", "name": "Antigravity (Gemini)", "family": "gemini"},
+    "opencode": {"exe": "opencode", "name": "OpenCode", "family": None},
+    "copilot": {"exe": "copilot", "name": "GitHub Copilot", "family": None},
 }
 
 # First path part of a model id (after an "openrouter/" or "opencode/" router prefix) -> family.

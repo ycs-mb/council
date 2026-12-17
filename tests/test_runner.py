@@ -916,8 +916,11 @@ class RunnerTests(unittest.TestCase):
         report = json.loads(output)
         self.assertEqual(code, 0)
         self.assertEqual(set(report["seats"]), set(runner.PROVIDERS))
-        self.assertTrue(all(seat["installed"] and seat["signed_in"] and seat["version"] == "fake-cli 1.0"
+        self.assertTrue(all(seat["installed"] and seat["version"] == "fake-cli 1.0"
                             for seat in report["seats"].values()))
+        # Copilot has no cheap local sign-in check: unknown, not a guess.
+        self.assertTrue(all(seat["signed_in"] for name, seat in report["seats"].items() if name != "copilot"))
+        self.assertIsNone(report["seats"]["copilot"]["signed_in"])
         self.assertEqual((report["needs_setup"], report["suggested_default_guest"]), (True, "gemini"))
         self.assertEqual(report["usable_guests"], ["gemini", "codex"])
         code, output, _ = self.run_main("seats", "--host", "claude", env={"FAKE_SIGNED_OUT": "1"})
@@ -1091,6 +1094,61 @@ class AgentRoleTests(unittest.TestCase):
     def test_a_gemini_agent_is_not_a_delegated_builder(self):
         with self.assertRaises(runner.RunError):
             runner.resolve_roles("claude", builder="agy-pro", config=self.CONFIG)
+
+
+class NewSeatRoleTests(unittest.TestCase):
+    """OpenCode and Copilot run many families: only a named agent with a known family can take a role."""
+    CONFIG = {"seats": ["claude", "codex", "gemini", "opencode", "copilot"], "agents": {
+        "oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"},
+        "oc-gpt": {"seat": "opencode", "model": "openrouter/openai/gpt-6"},
+        "oc-nomodel": {"seat": "opencode"},
+        "copilot-std": {"seat": "copilot"},
+        "copilot-gpt": {"seat": "copilot", "model": "gpt-6-luna"},
+    }}
+
+    def test_an_opencode_agent_can_review_and_has_its_models_family(self):
+        roles = runner.resolve_roles("claude", reviewer="oc-glm", config=self.CONFIG)
+        self.assertEqual(roles["reviewer"], "oc-glm")
+        self.assertEqual(runner.roster.resolve("oc-glm", self.CONFIG)["family"], "glm")
+
+    def test_a_bare_seat_or_an_agent_of_unknown_family_cannot_take_a_role(self):
+        for role in ("reviewer", "builder", "inspector"):
+            for name in ("opencode", "copilot", "oc-nomodel", "copilot-std"):
+                with self.subTest(role=role, name=name), self.assertRaisesRegex(runner.RunError, "family"):
+                    runner.resolve_roles("claude", **{role: name}, config=self.CONFIG)
+
+    def test_unknown_family_seats_are_never_picked_for_you(self):
+        # verified, saved, and listed: still not the default inspector
+        config = {**self.CONFIG, "checked": {p: {"works": True} for p in runner.PROVIDERS}}
+        roles = runner.resolve_roles("codex", config=config)
+        self.assertNotIn("opencode", roles.values())
+        self.assertNotIn("copilot", roles.values())
+
+    def test_whoever_builds_never_grades_by_family_across_seats(self):
+        # an OpenCode agent on an OpenAI model is the codex family: it cannot inspect a codex build
+        with self.assertRaises(runner.RunError):
+            runner.resolve_roles("claude", reviewer="oc-glm", builder="codex", inspector="oc-gpt", config=self.CONFIG)
+        # and an OpenCode agent on a GLM model can
+        roles = runner.resolve_roles("claude", reviewer="oc-gpt", builder="codex", inspector="oc-glm",
+                                     config=self.CONFIG)
+        self.assertEqual(roles["inspector"], "oc-glm")
+
+    def test_the_two_new_seats_cannot_host(self):
+        for seat in ("opencode", "copilot"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                runner.main(["roles", "--host", seat])
+        self.assertEqual(runner.HOSTS, ("claude", "codex", "gemini"))
+
+    def test_setup_does_not_add_the_new_seats_to_the_default_lineup(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"COUNCIL_HOME": home}), \
+             patch.object(runner, "cli_prefix", return_value=[sys.executable, "-c", ""]), \
+             patch.object(runner, "probe_seat", return_value={"signed_in": True}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(runner.main(["setup", "--host", "claude", "--default-guest", "codex"]), 0)
+            self.assertEqual(runner.load_config()["seats"], ["claude", "codex", "gemini"])
+            self.assertEqual(runner.main(["setup", "--host", "claude", "--default-guest", "codex",
+                                          "--seats", "claude,codex,opencode"]), 0)
+            self.assertEqual(runner.load_config()["seats"], ["claude", "codex", "opencode"])
 
 
 class AgentSetupTests(unittest.TestCase):

@@ -223,6 +223,17 @@ class AskTests(unittest.TestCase):
         self.assert_answer(code, result)
         self.assertIs(result["same_family"], False)
 
+    def test_the_copilot_seat_never_writes_and_the_new_seat_names_are_aliased(self):
+        self.configure(agents={"copilot-std": {"seat": "copilot"}})
+        for name in ("copilot", "gh-copilot", "copilot-std"):
+            with self.subTest(name=name):
+                code, result = self.invoke(name, extra=["--write", "auto"])
+                self.assert_refused(code, result, "only gives opinions")
+        self.assertEqual(ask.ALIASES["oc"], "opencode")
+        for loose in ("qwen", "deepseek", "kimi"):
+            self.assertNotIn(loose, ask.ALIASES)       # an alias would hide a missing agent
+        self.assertEqual(ask.ALLOW["opencode"], set())
+
     def test_consult_only_agent_cannot_write(self):
         self.configure(agents={"rev": {"seat": "codex", "roles": ["consult"]}})
         code, result = self.invoke("rev", extra=["--write", "auto"])

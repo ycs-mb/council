@@ -47,12 +47,17 @@ ALIASES = {
     "codex": "codex", "gpt": "codex", "chatgpt": "codex", "openai": "codex", "sol": "codex",
     "gemini": "gemini", "agy": "gemini", "antigravity": "gemini", "google": "gemini", "neon": "gemini",
     "claude": "claude", "anthropic": "claude", "fable": "claude", "opus": "claude", "sonnet": "claude",
+    # qwen / deepseek / kimi are not aliased: they are roster agents (oc-qwen ...), and an alias
+    # would hide a missing agent.
+    "opencode": "opencode", "oc": "opencode", "copilot": "copilot", "gh-copilot": "copilot",
 }
 # What --allow accepts, per seat. Anything else is refused rather than passed through.
 ALLOW = {
     "codex": set(),
     "gemini": {"images", "web", "shell", "project-writes"},
     "claude": {"shell"},
+    "opencode": set(),
+    "copilot": set(),
 }
 WINDOWS = os.name == "nt"
 
@@ -782,6 +787,8 @@ def work(a):
         if a.write and "build" not in roles:
             raise Fail(f"agent '{meta.get('agent') or seat}' is not allowed to build (roles: {', '.join(roles)}); "
                        "pick an agent with the build role")
+        if seat == "copilot" and a.write:
+            raise Fail("the copilot seat only gives opinions; it never writes. Pick a build agent.")
         if unknown:
             raise Fail(f"--allow {', '.join(unknown)} is not available for the {seat} seat "
                        f"(it accepts: {', '.join(sorted(ALLOW[seat])) or 'nothing'})")
@@ -972,8 +979,10 @@ def check(a, parse):
         except Exception as e:
             found[seat] = {"works": False, "error": f"{type(e).__name__}: {e}"}
 
+    # Only the three seats that can host. OpenCode and Copilot are never test-called automatically:
+    # a Copilot request is a counted premium request, and an OpenCode agent needs a model named.
     threads = [threading.Thread(target=one, args=(seat,)) for seat, info in before.items()
-               if info["installed"] and info["signed_in"] is not False]
+               if seat in plan_runner.HOSTS and info["installed"] and info["signed_in"] is not False]
     for t in threads:
         t.start()
     for t in threads:
@@ -992,7 +1001,7 @@ def check(a, parse):
 
     report = plan_runner.seats_report(a.host)
     summary = []
-    for seat in plan_runner.PROVIDERS:
+    for seat in plan_runner.HOSTS:
         info, result = report["seats"][seat], found.get(seat)
         if not info["installed"]:
             line = "not installed"
