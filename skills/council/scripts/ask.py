@@ -693,13 +693,21 @@ def work(a):
         if not Path(d).is_dir():
             raise Fail(f"--read is not a folder: {d}")
     defaults = CONFIG.get("models") if isinstance(CONFIG.get("models"), dict) else {}
-    if a.seat and a.seat.lower() not in ALIASES:
-        raise Fail(f"unknown seat '{a.seat}'; name one of: codex, gemini, claude")
+    profile = None
+    if a.seat:
+        name = a.seat.lower()
+        try:
+            profile = plan_runner.roster.resolve(name, CONFIG)
+        except KeyError:
+            if name not in ALIASES:
+                raise Fail(f"unknown seat or agent '{a.seat}'; name one of: "
+                           + ", ".join(plan_runner.roster.names(CONFIG)))
+            profile = plan_runner.roster.resolve(ALIASES[name], CONFIG)
     if a.own and a.locked:
         raise Fail("--own and --locked are opposites; pass one")
     # A named or verified guest wins. A direct first Ask can discover a guest
     # from local sign-in checks without calling every model or changing preferences.
-    seat_asked = ALIASES.get((a.seat or "").lower()) or plan_runner.saved_guest(CONFIG, a.host)
+    seat_asked = (profile or {}).get("seat") or plan_runner.saved_guest(CONFIG, a.host)
     choices = CONFIG.get("default_guest")
     pinned = isinstance(choices, dict) and a.host in choices
     if (not seat_asked and a.host and not pinned and not CONFIG.get("checked") and not a.standalone
@@ -721,7 +729,7 @@ def work(a):
                        "`runner.py seats` shows what is installed and saved")
         now = datetime.now()
         run_dir = (council_home() / "runs" / now.strftime("%Y%m%d") /
-                   f"{now.strftime('%H%M%S')}-{seat_new}-{slug(a.label or brief_src.stem)}-{secrets.token_hex(2)}")
+                   f"{now.strftime('%H%M%S')}-{(profile or {}).get('agent') or seat_new}-{slug(a.label or brief_src.stem)}-{secrets.token_hex(2)}")
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # One round at a time per conversation. The lock is taken before the record is read, so two
@@ -736,7 +744,8 @@ def work(a):
             if not isinstance(meta, dict) or meta.get("seat") not in ROUND or not isinstance(meta.get("rounds"), list):
                 raise Fail(f"{meta_path} is not a readable run record; start a new run folder")
             seat = meta["seat"]
-            if a.seat and ALIASES.get(a.seat.lower()) != seat:
+            if a.seat and (profile["seat"] != seat or (
+                    meta.get("agent") and profile["agent"] not in (None, meta["agent"]))):
                 raise Fail(f"{run_dir} belongs to seat '{seat}', not '{a.seat}'. Use a new run folder for a different agent.")
             if not meta.get("session_id"):
                 raise Fail(f"{run_dir} has no conversation to continue (its earlier round failed, returned no "
@@ -744,6 +753,8 @@ def work(a):
             for d in a.read:
                 if fwd(d) not in meta["read_dirs"]:
                     meta["read_dirs"].append(fwd(d))
+            if not profile and meta.get("agent") in plan_runner.roster.agents(CONFIG):
+                profile = plan_runner.roster.resolve(meta["agent"], CONFIG)     # its roles still apply
         else:
             seat = seat_new or seat_asked
             if not seat:
@@ -757,11 +768,18 @@ def work(a):
             d = defaults.get(seat) if isinstance(defaults.get(seat), dict) else {}
             meta = {"seat": seat, "host": a.host, "run_dir": str(run_dir), "cwd": fwd(cwd),
                     "read_dirs": [fwd(x) for x in a.read], "write_dirs": [], "session_id": None,
-                    "model": a.model or d.get("model"), "effort": a.effort or d.get("effort"), "rounds": []}
+                    "agent": (profile or {}).get("agent"),
+                    "family": profile["family"] if profile else plan_runner.roster.family_of(seat),
+                    "model": a.model or (profile or {}).get("model") or d.get("model"),
+                    "effort": a.effort or (profile or {}).get("effort") or d.get("effort"), "rounds": []}
         meta.setdefault("write_dirs", [])
         a.earlier_setup = meta.get("write_setup")
 
         unknown = [x for x in a.allow if x not in ALLOW[seat]]
+        roles = (profile or {}).get("roles") or ["consult", "build"]
+        if a.write and "build" not in roles:
+            raise Fail(f"agent '{meta.get('agent')}' is not allowed to build (roles: {', '.join(roles)}); "
+                       "pick an agent with the build role")
         if unknown:
             raise Fail(f"--allow {', '.join(unknown)} is not available for the {seat} seat "
                        f"(it accepts: {', '.join(sorted(ALLOW[seat])) or 'nothing'})")
@@ -906,9 +924,11 @@ def work(a):
             except Exception:
                 pass
 
-    return {"ok": ok, "seat": seat, "round": n, "run_dir": str(run_dir),
+    return {"ok": ok, "seat": seat, "agent": meta.get("agent"), "family": meta.get("family"),
+            "round": n, "run_dir": str(run_dir),
             # True when the guest is the host's own family: a second look, not an outside view.
-            "same_family": bool(meta.get("host")) and meta.get("host") == seat,
+            "same_family": bool(meta.get("host")) and
+                           plan_runner.roster.family_of(meta["host"]) == meta.get("family", seat),
             "answer": entry["answer"] if ok else None,
             "partial_answer": entry["answer"] if (not ok and has_answer) else None,
             "verdict": verdict, "can_continue": bool(meta.get("session_id")) and not keep_lock,
@@ -990,7 +1010,7 @@ def check(a, parse):
 def main(argv=None):
     global CONFIG
     ap = argparse.ArgumentParser(description="Send one brief to one outside agent (codex, gemini, claude).")
-    ap.add_argument("seat", nargs="?", help="codex | gemini | claude (or an alias). Leave out when continuing a run folder.")
+    ap.add_argument("seat", nargs="?", help="codex | gemini | claude, an alias, or an agent name from the roster. Leave out when continuing a run folder.")
     ap.add_argument("--brief", help="file holding the whole message for this round")
     ap.add_argument("--room", help="name of the task this conversation belongs to. Conversations with the same room "
                                    "show as one chat in the live viewer (watch.py). Default: a room of its own.")

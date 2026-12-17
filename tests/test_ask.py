@@ -205,6 +205,26 @@ class AskTests(unittest.TestCase):
         self.assertFalse(self.invocation.exists(), "the fake CLI was started")
         self.assertIn(message, result["error"])
 
+    def test_agent_name_runs_its_seat_with_its_model(self):
+        self.configure(agents={"codex-deep": {"seat": "codex", "model": "gpt-6-astra", "effort": "high"}})
+        code, result = self.invoke("codex-deep")
+        self.assert_answer(code, result)
+        argv = self.invocation_record()["argv"]
+        self.assertEqual(option_values(argv, "-m"), ["gpt-6-astra"])
+        self.assertEqual((result["seat"], result["agent"], result["family"]), ("codex", "codex-deep", "codex"))
+        self.assertEqual(self.meta(result)["agent"], "codex-deep")
+
+    def test_same_family_is_by_family(self):
+        self.configure(agents={"opus": {"seat": "claude", "model": "opus"}})
+        code, result = self.invoke("opus", extra=["--host", "claude"])
+        self.assert_answer(code, result)
+        self.assertIs(result["same_family"], True)
+
+    def test_consult_only_agent_cannot_write(self):
+        self.configure(agents={"rev": {"seat": "codex", "roles": ["consult"]}})
+        code, result = self.invoke("rev", extra=["--write", "auto"])
+        self.assert_refused(code, result, "not allowed to build")
+
     def test_windows_claude_login_flag_is_only_for_a_fresh_claude_review(self):
         flag = "--windows-claude-login"
         with patch.object(ask.plan_runner, "windows_claude_env",
