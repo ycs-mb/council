@@ -15,9 +15,9 @@ Twelve tasks with the class of agent the rules in [routing.md](routing.md) shoul
 | 7 | Write fixtures for 40 parser cases | `opencode` build agent (`oc-coder`) | 5 | Repetitive data work; the host runs the parser tests over the fixtures afterwards. |
 | 8 | Fix a flaky test after two failed attempts | `opus` consult, then the host builds | 1 | The host is stuck, so a stronger second look comes first; the fix still stays with the host. |
 | 9 | Write the changelog entry and usage section for the new `--dry-run` flag | cheapest `build` agent with `docs` in `good_for` (`free` before `low`) | 6 | Bounded, and the link check and the diff are the check. Nothing else matched first. |
-| 10 | Change the refund calculation in the payments service to handle partial refunds | host builds; the diff is then reviewed by another family | 1 | Money, and costly if wrong. The reviewer must not be the host's family. |
+| 10 | Change the refund calculation in the payments service to handle partial refunds | host builds; the diff is then reviewed by a panel of 2 to 3 families, none the host's | 1 | Money, and costly if wrong, so the diff gets a panel (section 4), and no panel member shares the host's family. |
 | 11 | Review a 20-line change to a helper before merge | one consultant from another family than the builder | Reviews | A routine change needs one outside view, not a panel. |
-| 12 | Add tests for the existing `slugify()`, but `codex-fast` shows `available: false` today | the next cheapest available `build` agent, proposed to the user | 2, then Availability | Tests that must pass are rule 2 work for a `codex` agent, but its quota ran out. Skip it, and do not switch silently: report it, propose the next one, wait for a yes. |
+| 12 | Add tests for the existing `slugify()`, but `codex-fast` shows `available: false` today | the cheapest available `build` agent whose `good_for` matches (often `oc-coder`), proposed to the user and used only after a yes | 2, then Availability | Tests that must pass are rule 2 work for a `codex` agent, but its quota ran out. Skip it, and do not switch silently: report it, propose the next one, wait for a yes. |
 
 ## How the rows were checked against the rules
 

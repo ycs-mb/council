@@ -21,10 +21,10 @@ Break the request into pieces. Each piece needs a clear owner and a pass/fail ch
 First match wins, top to bottom. The order matters: the narrow cases come before the general "bounded with a check" rule at the end, because that one would otherwise match every one of them.
 
 1. **Ambiguous, architectural, or costly if wrong** (auth, payments, migrations, concurrency, data loss, a public API) → the host builds it. Use the `opus` agent for a consult when the host is stuck (for example after two failed attempts) or the risk is high.
-2. **The builder has to iterate on compiler or test output** (new logic with tests to get green, build errors to chase) → a `codex` agent with the `build` role. Codex is the only seat whose shell is sandboxed to its folder.
+2. **The builder has to iterate on compiler or test output** (new logic with tests to get green, build errors to chase) → a `codex` agent with the `build` role. Codex is the only seat whose shell is sandboxed to its folder. A check run after the build is not rule 2; a builder iterating against compile or test output is.
 3. **Trivial text edits in a few files** (a typo, a comment, a string, a version number) → `haiku`.
 4. **Reads many files or a large context, and the output is an answer rather than code** → a `gemini` agent (consult). The host checks the claims it makes.
-5. **Bulk or repetitive work** (the same change across many files, many similar cases or fixtures), or every matching free agent is unavailable today → an `opencode` build agent such as `oc-coder`, when the roster has one.
+5. **Bulk or repetitive work** (the same change across many files, many similar cases or fixtures) → an `opencode` build agent such as `oc-coder`, when the roster has one.
 6. **Anything else that is bounded and has a check** (helpers, docs, small refactors, data and config files) → the cheapest available `build` agent whose `good_for` matches the piece. Cost order: `free`, then `low`, then `premium`.
 
 If no agent fits a piece, the host does it and says so in the routing line.
@@ -38,11 +38,13 @@ If no agent fits a piece, the host does it and says so in the routing line.
 
 ## 5. Availability
 
-Run `runner.py agents` once per task. Skip any agent with `available: false`: its quota ran out today. `today` shows what each agent has done so far. Never switch to another agent silently after a failure. Report it and propose the next candidate, and let the user say yes.
+Run `runner.py agents` once per task. Skip any agent with `available: false`: its quota ran out today. `today` shows what each agent has done so far. `available` is a guess from today's log, and the host may override it (a quota that reset, or an agent the user asks for by name). Quota is per account for `codex`, `gemini`, `opencode` and `copilot`: when any agent on one of those seats, or the bare seat, hit its quota (its last call today), every agent on that seat shows `available: false`, and `seat_quota_hit` says which seats. For `claude` only the agent's own hit counts, since limits are per model. A later good call clears the hit.
+
+If the agent a rule names is unavailable, propose the cheapest available build agent whose `good_for` matches (often `oc-coder`) and wait for a yes. Never switch to another agent silently after a failure. Report it and propose the next candidate, and let the user say yes.
 
 ## 6. Cost
 
-Prefer `free`, then `low`. `premium` and `scarce` agents need a reason in the routing line.
+Prefer `free`, then `low`. `premium` and `scarce` agents need a reason in the routing line, and `scarce` agents (Copilot) are used only when the user names them.
 
 ## 7. Parallel work
 
