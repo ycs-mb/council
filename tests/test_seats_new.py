@@ -372,3 +372,17 @@ class SymlinkTests(unittest.TestCase):
     def test_a_link_to_the_folder_itself_is_inside(self):
         os.symlink(self.work, self.work / "sub" / "up")
         self.assertEqual(seats_new.escaping_symlinks(self.work), [])
+
+
+class PublicFilesTests(unittest.TestCase):
+    """The fixtures and cards ship in a public fork: nothing from the machine they were captured on."""
+    BANNED = ("awesome-copilot", "WorkIQ", "aframe", "+05:30", "$0.30", "45 of 73", "/Users/", "newsletter-create",
+              "collab-canvas", "browser-use", "ycs")
+
+    def test_no_personal_setup_details_in_fixtures_or_seat_cards(self):
+        files = list(FIXTURES.glob("*")) + list((ROOT / "skills/council/seats").glob("*.md"))
+        self.assertTrue(files)
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            for word in self.BANNED:
+                self.assertNotIn(word, text, f"{path.name} mentions {word}")

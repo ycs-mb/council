@@ -104,7 +104,7 @@ How hard the folder boundary is depends on the family and the setup, and each se
 - **Claude** is cleanly limited by its tool list in the standard setup. With your own setup turned on it follows your own permission mode, so the folder is where it works, not a wall.
 - **Gemini** through Antigravity cannot run commands as a reviewer, and can only be held to a folder outside your project, so its builds land in a staging folder and get copied in. With your own setup or a shell turned on, its shell is not held to that folder.
 - **OpenCode** (any model it knows: DeepSeek, Kimi, GLM, Qwen, MiniMax, even a Claude or GPT model through it) is limited by a per-run permission file that denies everything and then allows reading the folders it was given. A reviewer has no shell, no web and no Code Mode; a builder can edit only inside its own folder and has no shell. Both were verified live with a free model. It is not guaranteed hook-free: your OpenCode plugins are denied, but whether one's startup hook runs was not checked.
-- **GitHub Copilot** only gives opinions. Writes, commands and memories are denied, child processes are blocked, and every round is capped in AI credits (Copilot's own minimum is 30). Your approved URLs and personal skills stay visible to it.
+- **GitHub Copilot** only gives opinions. Writes, commands, memories, web access and `.env` files are denied, it is offered only a file viewer and a file finder, child processes and plugin discovery are blocked, and every round is capped in AI credits (Copilot's own minimum is 30). Your personal skills stay visible to it.
 
 Every result reports the setup a guest actually had and anything that could act outside its folder.
 
