@@ -19,7 +19,7 @@ import os
 from pathlib import Path
 import re
 import sys
-import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -132,10 +132,36 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _post(req, handlers, timeout: float):
+    """The blocking part of the call. Runs in a worker thread so the caller can enforce a total time limit."""
+    try:
+        with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
+            chunks, size = [], 0
+            while chunk := resp.read(65536):
+                size += len(chunk)
+                if size > MAX_REPLY_BYTES:
+                    return None, "reply too large"
+                chunks.append(chunk)
+        return json.loads(b"".join(chunks).decode("utf-8")), None
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return None, f"http {exc.code}"
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        bad_reply = isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError, RecursionError))
+        return None, "bad reply" if bad_reply else "bad request"
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        inner = getattr(exc, "reason", exc)
+        return None, "timeout" if isinstance(inner, TimeoutError) or isinstance(exc, TimeoutError) else "network error"
+    except Exception:
+        return None, "network error"
+
+
 def call_jev(body: dict, *, base_url: str, key, timeout: float = TIMEOUT):
-    """POST the request. Returns (reply, None) or (None, reason). Never raises.
+    """POST the request. Returns (reply, None) or (None, reason). Never raises, and never takes much longer than `timeout`.
 
     `reason` is one of a fixed set of short phrases, never exception text, so the key cannot leak into it.
+    The time limit covers the whole call (name lookup, connect, headers, body): a socket timeout alone
+    only limits each single read, so the work runs in a daemon thread that the caller stops waiting for.
     """
     key = key.strip() if isinstance(key, str) else ""
     if not key:
@@ -144,32 +170,22 @@ def call_jev(body: dict, *, base_url: str, key, timeout: float = TIMEOUT):
         return None, "bad key"
     try:
         base = validate_base_url(base_url)
+        req = urllib.request.Request(base + ENDPOINT, data=json.dumps(body).encode("utf-8"), method="POST",
+                                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                              "Accept": "application/json"})
     except ValueError:
         return None, "bad base url"
+    except Exception:
+        return None, "bad request"
     local = _is_loopback(urllib.parse.urlsplit(base).hostname or "")
     handlers = [_NoRedirect] + ([urllib.request.ProxyHandler({})] if local else [])
-    req = urllib.request.Request(base + ENDPOINT, data=json.dumps(body).encode("utf-8"), method="POST",
-                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
-                                          "Accept": "application/json"})
-    deadline = time.monotonic() + timeout
-    try:
-        with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
-            chunks, size = [], 0
-            while chunk := resp.read(65536):
-                size += len(chunk)
-                if size > MAX_REPLY_BYTES:
-                    return None, "reply too large"
-                if time.monotonic() > deadline:
-                    return None, "timeout"
-                chunks.append(chunk)
-        return json.loads(b"".join(chunks).decode("utf-8")), None
-    except urllib.error.HTTPError as exc:
-        return None, f"http {exc.code}"
-    except (ValueError, UnicodeDecodeError) as exc:
-        return None, "bad reply" if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)) else "bad request"
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
-        inner = getattr(exc, "reason", exc)
-        return None, "timeout" if isinstance(inner, TimeoutError) or isinstance(exc, TimeoutError) else "network error"
+    done: list = []
+    worker = threading.Thread(target=lambda: done.append(_post(req, handlers, timeout)), daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive() or not done:
+        return None, "timeout" if worker.is_alive() else "network error"
+    return done[0]
 
 
 def settings(config: dict) -> dict:

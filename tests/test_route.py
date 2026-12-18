@@ -11,6 +11,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,7 +73,7 @@ class RequestTests(unittest.TestCase):
         self.assertNotIn(home, state)
         self.assertNotIn("sk-abcdefghijklmnop", state)
         self.assertIn("~/secret/proj/app.py", state)
-        self.assertLessEqual(len(state), route.MAX_TASK_CHARS + 600)
+        self.assertLessEqual(len(state), route.MAX_TASK_CHARS)
 
     def test_an_agent_called_host_is_never_offered(self):
         agents = {**AGENTS, "host": {"seat": "claude", "roles": ["build"], "good_for": [], "available": True}}
@@ -149,11 +151,26 @@ class FakeServerCase(unittest.TestCase):
                 pass
 
             def do_POST(self):
+                release = case.release          # this request's own event: a test may replace case.release
                 case.seen = {"path": self.path, "auth": self.headers.get("Authorization"),
                              "body": json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())}
                 try:
                     if case.mode == "slow":
-                        case.release.wait(3)
+                        release.wait(3)
+                    elif case.mode == "stall_after_status":
+                        self.wfile.write(b"HTTP/1.0 200 OK\r\n")
+                        release.wait(10)
+                        return
+                    elif case.mode in ("drip_header", "drip_body"):
+                        # one byte every 0.3 s: each socket read succeeds, so only a total deadline stops it
+                        head = b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n"
+                        if case.mode == "drip_body":
+                            self.wfile.write(head)
+                        for byte in (b" " * 400 if case.mode == "drip_body" else head):
+                            self.wfile.write(bytes([byte]))
+                            if release.wait(0.3):
+                                return
+                        return
                     elif case.mode == "redirect":
                         self.send_response(302)
                         self.send_header("Location", "http://127.0.0.1:1/elsewhere")
@@ -204,6 +221,41 @@ class CallTests(FakeServerCase):
         start = time.monotonic()
         self.assertEqual(self.call(timeout=0.5), (None, "timeout"))
         self.assertLess(time.monotonic() - start, 2.5)
+
+    def test_a_server_that_drips_bytes_cannot_hold_the_call_past_the_total_limit(self):
+        for mode in ("drip_header", "drip_body", "stall_after_status"):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                start = time.monotonic()
+                self.assertEqual(self.call(timeout=1.0), (None, "timeout"))
+                self.assertLess(time.monotonic() - start, 1.5)
+                self.release.set()
+                self.release = threading.Event()   # the handler thread of this mode is let go; next mode gets a fresh one
+
+    def test_a_hang_in_name_lookup_is_cut_at_the_total_limit(self):
+        stuck = threading.Event()
+        with patch.object(urllib.request.OpenerDirector, "open", lambda *a, **k: stuck.wait(5)):
+            start = time.monotonic()
+            self.assertEqual(self.call(timeout=0.5), (None, "timeout"))
+            self.assertLess(time.monotonic() - start, 1.0)
+        stuck.set()
+
+    def test_a_recursion_error_is_a_failure_not_a_crash(self):
+        real = json.loads
+
+        def deep(text, *a, **k):          # the fake server parses requests with the same json module
+            if "answers" in str(text):
+                raise RecursionError
+            return real(text, *a, **k)
+        with patch.object(json, "loads", deep):
+            self.assertEqual(self.call(), (None, "bad reply"))
+
+    def test_the_error_response_body_is_closed(self):
+        body = io.BytesIO(b"nope")
+        err = urllib.error.HTTPError(self.url, 500, "x", {}, body)
+        with patch.object(urllib.request.OpenerDirector, "open", side_effect=err):
+            self.assertEqual(self.call(), (None, "http 500"))
+        self.assertTrue(body.closed)
 
     def test_unreachable_server_is_a_network_error(self):
         self.server.shutdown()
