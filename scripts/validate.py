@@ -40,6 +40,14 @@ def validate(root=ROOT):
                 errors.append(f"{folder}: missing name/version")
         except (OSError, ValueError) as exc:
             errors.append(f"{folder}: {exc}")
+    versions = {}
+    for folder in (".claude-plugin", ".codex-plugin"):
+        try:
+            versions[folder] = json.loads((root / folder / "plugin.json").read_text(encoding="utf-8")).get("version")
+        except (OSError, ValueError):
+            pass
+    if len(set(versions.values())) > 1:
+        errors.append(f"plugin manifests disagree on version: {versions}")
     marketplace = json.loads((root / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
     if marketplace["plugins"][0]["name"] != "claudex-loop":
         errors.append("Claude marketplace plugin name mismatch")

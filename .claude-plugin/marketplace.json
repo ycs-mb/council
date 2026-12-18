@@ -5,13 +5,13 @@
     "url": "https://youtube.com/@chaseai"
   },
   "metadata": {
-    "description": "Council brings Claude Code, Codex and Gemini together for second opinions, live discussions and code reviews."
+    "description": "Council brings Claude Code, Codex, Gemini, OpenCode and Copilot together for second opinions, live discussions, routed builds and code reviews."
   },
   "plugins": [
     {
       "name": "claudex-loop",
       "source": "./",
-      "description": "Council: bring an agent from another model family (Claude, Codex, or Gemini through Antigravity) into the task at hand, from a blind second opinion to the full plan, review, build and cold-check loop. Formerly Claudex Loop; the old commands still work."
+      "description": "Council: bring an agent from another model family (Claude, Codex, Gemini through Antigravity, or OpenCode and GitHub Copilot as guests) into the task at hand, from a blind second opinion to the full plan, review, build and cold-check loop. Name agents in a roster, use routing to pick one for each piece of a build, and build each piece in its own worktree. Formerly Claudex Loop; the old commands still work."
     }
   ]
 }
