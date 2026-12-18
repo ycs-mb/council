@@ -1,5 +1,7 @@
 """Tests for the builder bake-off helpers. No model calls."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -183,7 +185,8 @@ class RunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             seen = []
             with patch.dict(os.environ, {"COUNCIL_HOME": str(Path(tmp) / "mine")}), \
-                 patch.object(bakeoff, "run", side_effect=lambda *args: seen.append(args[-1]) or {}):
+                 patch.object(bakeoff, "run", side_effect=lambda *args: seen.append(args[-1]) or {}), \
+                 contextlib.redirect_stdout(io.StringIO()):
                 bakeoff.main(["--repo", tmp, "--brief", "b.md", "--test", "true", "--agents", "oc-a"])
             self.assertTrue(seen[0].is_relative_to(Path(tmp) / "mine" / "bakeoff"), seen)
 

@@ -8,14 +8,14 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from usage import council_home  # noqa: E402  (the one place that knows where Council keeps its files)
 
 
 class WorktreeError(Exception):
     pass
-
-
-def council_home() -> Path:
-    return Path(os.environ.get("COUNCIL_HOME") or os.environ.get("JURY_HOME") or Path.home() / ".council")
 
 
 def _git(repo, *args) -> str:

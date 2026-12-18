@@ -41,6 +41,10 @@ class WorktreeTests(unittest.TestCase):
         git(self.repo, "add", "-A")
         git(self.repo, *IDENT, "commit", "-qm", "base")
 
+    def test_the_council_home_is_the_one_from_usage(self):
+        self.assertEqual(worktrees.council_home.__module__, "usage")
+        self.assertEqual(worktrees.council_home(), self.home)
+
     def test_create_outside_project_on_council_branch(self):
         wt = worktrees.create(self.repo, agent="codex-fast", label="csv writer")
         path = Path(wt["path"])
