@@ -45,6 +45,7 @@ def validate(root=ROOT):
         errors.append("Claude marketplace plugin name mismatch")
     for script in ("skills/council/scripts/runner.py", "skills/council/scripts/ask.py", "skills/council/scripts/watch.py",
                    "skills/council/scripts/challenge.py", "skills/council/scripts/seats_new.py",
+                   "skills/council/scripts/route.py",
                    "skills/claudex-loop/scripts/runner.py"):
         if not (root / script).is_file():
             errors.append(f"Missing script: {script}")

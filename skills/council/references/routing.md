@@ -10,7 +10,7 @@ The host decides, and says each route in one line per piece:
 → <agent>: <reason in 12 words or fewer>
 ```
 
-For example: `→ codex-fast: bounded, has tests, free quota left`. A suggestion from a routing backend (Part 3b, not built yet) is advice, never an order.
+For example: `→ codex-fast: bounded, has tests, free quota left`. A suggestion from the optional routing backend (section 9) is advice, never an order.
 
 ## 2. Split first
 
@@ -56,3 +56,30 @@ Pieces that touch different files can run at once, each in its own worktree (Par
 2. Ask again before each merge into the project.
 
 Consult-only rounds need no approval.
+
+## 9. Routing backend (optional)
+
+Off by default. When `runner.py agents` shows `"router": {"backend": "jev", ...}`, a fast, cheap API (Jev) can propose a route for each piece, so the host spends fewer tokens on routine routing. It never decides. `"key_set": false` means the key is missing, so every call will simply fall back.
+
+For each piece the host has already split off (section 2), run:
+
+```
+python SCRIPTS/route.py --task "<the piece, in plain words>" --role build|consult
+```
+
+It prints one JSON line: `route` (an agent name, `host`, or `null`), `confidence`, `fallback` (`"host"` or `null`), `candidates`, and a `reason` when there is no route.
+
+- **`fallback: null` and `route` is an agent** (confidence at or above the threshold, default 0.8): a suggestion. Run it through sections 3 to 6 yourself. Take it only if it agrees with them. Write the line as `→ haiku (jev 0.91): <reason>`.
+- **`route: "host"`**: the host does it.
+- **`fallback: "host"`** (any failure: no key, timeout, an error from the API, an unreadable reply, a name that is not in the roster, confidence below the threshold): the backend gave no advice. Decide as usual, from the rules, and do not retry it or wait for it.
+
+What does not change:
+
+- **Hard or risky work stays with the host** (rule 1), whatever the backend says. A suggestion never moves a piece from the host to another agent unless the rules agree.
+- A diff that matters still gets a panel (section 4), and review routes follow section 4, not the backend.
+- The two approval points (section 8) are unchanged: the routing plan, with the backend's suggestions marked, is shown for one yes before any agent writes; each merge needs its own yes.
+- Availability and cost rules (sections 5 and 6) apply. The backend is only offered agents that are `available` today, and `scarce` agents (Copilot) only when the piece names them.
+
+Privacy: each call sends Jev the piece's text (cut to 8000 characters, with the home folder and anything shaped like a key or token removed), plus the names and `good_for` words of the candidate agents. Never put file contents, secrets, client code or private paths in the piece. If a piece needs any of that, do not run the backend for it; decide yourself.
+
+Setup: `python SCRIPTS/runner.py setup --host <host> --router jev [--router-threshold 0.8] [--router-model jev-1.14.0] [--router-base-url https://api.typesafe.ai]`, and `--router host` to turn it off. The key comes only from the environment variable `JEV_API_KEY` (get one at console.typesafe.ai/keys and put it in your shell profile). It is never written to `config.json`, the log or the repo. The base URL must be `https`; plain `http` is accepted only for `localhost` or `127.0.0.1`.
