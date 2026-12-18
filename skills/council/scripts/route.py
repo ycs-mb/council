@@ -103,3 +103,23 @@ def build_request(task: str, agents: dict, role: str, *, model: str) -> dict:
     criteria = {"host": HOST_CRITERIA, **{n: _criteria(agents[n]) for n in names}}
     return {"model": model, "state": redact(task),
             "questions": {"route": {"type": "choice", "instructions": INSTRUCTIONS[role], "criteria": criteria}}}
+
+
+def fallback(reason: str, confidence=None) -> dict:
+    return {"route": None, "confidence": confidence, "fallback": "host", "reason": reason}
+
+
+def interpret(reply, allowed: list[str], threshold: float) -> dict:
+    """Read answers.route.choice and .confidence. Anything odd, or below the threshold, means: the host decides."""
+    answer = reply.get("answers") if isinstance(reply, dict) else None
+    answer = answer.get("route") if isinstance(answer, dict) else None
+    if not isinstance(answer, dict):
+        return fallback("unreadable reply")
+    choice, conf = answer.get("choice"), answer.get("confidence")
+    if not isinstance(choice, str) or choice not in allowed:
+        return fallback("route not in the roster")
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0 <= conf <= 1:
+        return fallback("unreadable confidence")
+    if conf < threshold:
+        return fallback("below threshold", conf)
+    return {"route": choice, "confidence": conf, "fallback": None}

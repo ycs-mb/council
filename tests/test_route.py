@@ -66,5 +66,40 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(route.candidates(agents, "build"), ["haiku"])
 
 
+def reply(choice, confidence):
+    return {"model": "jev-1.14.0", "answers": {"route": {"type": "choice", "choice": choice, "confidence": confidence,
+                                                         "probabilities": {}}}}
+
+
+class InterpretTests(unittest.TestCase):
+    ALLOWED = ["host", "haiku"]
+
+    def test_confident_known_route_is_proposed(self):
+        got = route.interpret(reply("haiku", 0.91), self.ALLOWED, 0.8)
+        self.assertEqual(got, {"route": "haiku", "confidence": 0.91, "fallback": None})
+
+    def test_confidence_exactly_at_the_threshold_is_accepted(self):
+        self.assertEqual(route.interpret(reply("haiku", 0.8), self.ALLOWED, 0.8)["route"], "haiku")
+
+    def test_low_confidence_falls_back_to_host(self):
+        got = route.interpret(reply("haiku", 0.5), self.ALLOWED, 0.8)
+        self.assertEqual((got["route"], got["fallback"], got["confidence"]), (None, "host", 0.5))
+        self.assertEqual(got["reason"], "below threshold")
+
+    def test_unknown_route_or_bad_reply_falls_back(self):
+        bad = (reply("ghost", 0.99), {"answers": {"route": {"confidence": 0.99}}}, {"answers": {}}, {"answers": []},
+               "nonsense", None, [], reply("haiku", "high"), reply("haiku", True), reply("haiku", 1.5),
+               reply("haiku", -0.1), reply("haiku", float("nan")), reply(["haiku"], 0.99))
+        for item in bad:
+            with self.subTest(reply=item):
+                got = route.interpret(item, self.ALLOWED, 0.8)
+                self.assertEqual((got["route"], got["fallback"]), (None, "host"))
+                self.assertTrue(got["reason"])
+
+    def test_host_route_is_accepted_as_host(self):
+        got = route.interpret(reply("host", 0.95), self.ALLOWED, 0.8)
+        self.assertEqual((got["route"], got["fallback"]), ("host", None))
+
+
 if __name__ == "__main__":
     unittest.main()
