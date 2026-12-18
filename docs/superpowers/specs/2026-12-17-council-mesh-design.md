@@ -31,7 +31,9 @@ Claude Code running **Sonnet** is the only host and makes every decision. It wor
 
 Each part is its own plan in `docs/superpowers/plans/` and its own PR from a branch off `feat/council-mesh`. Parts 3 and 4 can run in parallel once Part 1 merges.
 
-## Starter roster (written by `/council setup`, edited by the user)
+## Starter roster (added by the `setup --add-agent` lines pasted from `SKILL.md`, edited by the user)
+
+`/council setup` only checks seats and saves choices; it does not write the roster. Each starter agent below is one paste-in command in `SKILL.md`.
 
 An agent name must differ from every seat name (`copilot` is a seat, so its starter agent is `copilot-std`).
 
@@ -49,9 +51,9 @@ An agent name must differ from every seat name (`copilot` is a seat, so its star
 | `oc-minimax` | opencode | `openrouter/minimax/minimax-m4` | consult | low |
 | `oc-free` | opencode | `openrouter/z-ai/glm-5.3:free` | consult | free |
 | `oc-coder` | opencode | bake-off winner; provisional `openrouter/moonshotai/kimi-k2.7-code` | build | low |
-| `copilot-std` | copilot | Copilot default | consult | scarce, `max_credits: 1` |
+| `copilot-std` | copilot | Copilot default (no model, so family unknown) | consult | scarce, `max_credits: 30` |
 
-Model ids are pinned (no `~…-latest` aliases) so run records say exactly which model reviewed what. "Newest flagship" was read from version numbers in `opencode models`, not from benchmarks; the bake-off picks the builder on the user's own code.
+Copilot refuses a cap below 30 AI credits, so `max_credits` is clamped up to 30. `sonnet`, `haiku` and `oc-coder` are build-only; `codex-fast` and `agy-pro` ship without a model (the CLI default) and the user adds one. Model ids are pinned (no `~…-latest` aliases) so run records say exactly which model reviewed what. "Newest flagship" was read from version numbers in `opencode models`, not from benchmarks; the bake-off picks the builder on the user's own code.
 
 ## How the host decides (Part 3)
 
@@ -78,7 +80,7 @@ Optional 3b: a Jev call proposes `route + confidence`; Sonnet accepts at confide
 - **OpenCode read round**: `opencode run --standalone --format json --agent council-review`, with a per-run config whose `council-review` agent denies `edit`, `shell`, `subagent`, `webfetch`, `skill`, and whose policies deny all MCP, skills and plugins. Agent rules are appended last, so the run's agent rules win over the user's global ones. `--standalone` so a background server's already-loaded config is not used. Never `--auto`.
 - **OpenCode write round**: a separate `council-build` agent that allows `edit` only inside the write folder; shell denied in the standard setup. Writes go to a staging folder or a council worktree until a live test shows path rules hold.
 - **Copilot read round**: `copilot -p … --output-format json --no-ask-user --no-custom-instructions --disable-builtin-mcps --deny-tool shell --deny-tool write --deny-tool memory --max-ai-credits N`, `COPILOT_ALLOW_PROCESS_SPAWN=0`; never `--allow-all*` or `--yolo`. Deny rules win over every allow.
-- Both: JSON review extracted from the reply (last JSON object), checked by `validate_review()`, one retry with the validation error.
+- Both: one JSON review object extracted from the reply (the whole reply first, then the one object with a `verdict`; two valid ones are refused), checked by `validate_review()`, one retry with the validation error.
 - Every boundary is verified live once and recorded in the seat card and `VALIDATION.md` before the seat is offered.
 
 ## Out of scope

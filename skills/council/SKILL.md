@@ -63,7 +63,17 @@ python SCRIPTS/runner.py setup --host <host> --remove-agent <name>
 
 **OpenCode agents are how you reach DeepSeek, Kimi, GLM, Qwen and MiniMax.** The `opencode` seat runs any model OpenCode knows (`opencode models`), and each vendor counts as its own family, read from the model id (`openrouter/z-ai/glm-5.4` is `glm`; `openrouter/openai/gpt-6` is `codex`, so a Codex host gets a second look, not an outside view). A bare `opencode` or `copilot` seat has no model and so no known family: `runner.py` will not use it for a review or inspection, and `ask.py` reports its family as `unknown`. Copilot is consult-only and credit-capped (`--max-ai-credits` is at least 30; a lower roster value is raised to it).
 
-Starter roster for these seats (each line adds one agent; the model ids are pinned so a run record says exactly which model answered, and `opencode models` shows what is available to you):
+Starter roster for the seats you already have (Claude, Codex, Antigravity). Each line adds one agent; leave out what you do not use. The two without a `--model` use the CLI's own default: add `--model <id>` for a small Codex model (`codex-fast`) or a Gemini Pro one from `agy models` (`agy-pro`), so the record names it.
+
+```
+python SCRIPTS/runner.py setup --host <host> --add-agent opus --seat claude --model opus --effort high --roles consult,build --cost premium --good-for architecture,hard-bugs,security
+python SCRIPTS/runner.py setup --host <host> --add-agent sonnet --seat claude --model sonnet --roles build --cost premium --good-for features,refactors,tests
+python SCRIPTS/runner.py setup --host <host> --add-agent haiku --seat claude --model haiku --roles build --cost low --good-for small-edits,docs,tests
+python SCRIPTS/runner.py setup --host <host> --add-agent codex-fast --seat codex --roles consult,build --cost free --good-for tests,small-features,scripts
+python SCRIPTS/runner.py setup --host <host> --add-agent agy-pro --seat gemini --roles consult --cost free --good-for large-reading,second-opinion
+```
+
+Starter roster for OpenCode and Copilot (each line adds one agent; the model ids are pinned so a run record says exactly which model answered, and `opencode models` shows what is available to you):
 
 ```
 python SCRIPTS/runner.py setup --host <host> --add-agent oc-deepseek --seat opencode --model openrouter/deepseek/deepseek-v4-pro --roles consult --cost low
@@ -73,10 +83,10 @@ python SCRIPTS/runner.py setup --host <host> --add-agent oc-qwen --seat opencode
 python SCRIPTS/runner.py setup --host <host> --add-agent oc-minimax --seat opencode --model openrouter/minimax/minimax-m4 --roles consult --cost low
 python SCRIPTS/runner.py setup --host <host> --add-agent oc-free --seat opencode --model openrouter/z-ai/glm-5.3:free --roles consult --cost free
 python SCRIPTS/runner.py setup --host <host> --add-agent oc-coder --seat opencode --model openrouter/moonshotai/kimi-k2.7-code --roles build --cost low
-python SCRIPTS/runner.py setup --host <host> --add-agent copilot-std --seat copilot --family gemini --roles consult --cost scarce --max-credits 30
+python SCRIPTS/runner.py setup --host <host> --add-agent copilot-std --seat copilot --roles consult --cost scarce --max-credits 30
 ```
 
-`oc-coder` is provisional: pick the builder on your own code with `python SCRIPTS/bakeoff.py` (see the script's header). It runs code the candidate agents write, so use a small throwaway project that holds nothing secret, and a task whose test fails before the work is done. `copilot-std` has no model, so it is for Ask rounds only: its family is what you wrote in `--family`, and Copilot's `auto` picks the real model on the server. To review or inspect with Copilot, give the agent a model (`--model <id from copilot --help>`) or pass `--model` on the call; the model that answers is then reported and checked against the family.
+`oc-coder` is provisional: pick the builder on your own code with `python SCRIPTS/bakeoff.py` (see the script's header). It runs code the candidate agents write, so use a small throwaway project that holds nothing secret, and a task whose test fails before the work is done. Copilot is consult-only. `copilot-std` has no model, so it is for Ask rounds only, and its family shows as unknown: Copilot's `auto` may route to any vendor, so Council does not guess one. To review or inspect with Copilot, give the agent a pinned model (`--model <id from copilot --help>`) or pass `--model` on the call; the model that answers is then reported and checked against the family.
 
 Same family is judged by model family, not seat name. Opus reviewing for a Sonnet host is a second look, not an outside view. `runner.py` refuses a same-family reviewer or inspector unless the user saved a same-family guest. `ask.py` does not refuse; it reports `same_family: true` in its result, and you must say so to the user. A `consult`-only agent cannot be given `--write` or build, and a run keeps the roles it started with: naming another agent or seat on a continued run is refused. Only a seat that runs many families (`opencode`, `copilot`) may set `--family` on an agent; Claude, Codex and Gemini agents always keep their seat's family. On those two seats a run's family follows the model actually asked for, so `--model openrouter/openai/gpt-6` on a GLM agent makes it a `codex`-family guest, and a follow-up cannot switch a run to another family.
 

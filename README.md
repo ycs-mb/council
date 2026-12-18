@@ -164,13 +164,16 @@ python skills/council/scripts/runner.py setup --host claude --default-guest gemi
 | Agent | Seat | Model | Roles | Cost |
 |---|---|---|---|---|
 | `opus` | claude | `opus` (effort high) | consult, build | premium |
+| `sonnet` | claude | `sonnet` | build | premium |
 | `haiku` | claude | `haiku` | build | low |
-| `codex-fast` | codex | small GPT (your choice) | consult, build | free |
-| `agy-pro` | gemini | Gemini Pro | consult | free |
+| `codex-fast` | codex | the CLI's default, or a small model you pick | consult, build | free |
+| `agy-pro` | gemini | the CLI's default, or a Gemini Pro from `agy models` | consult | free |
 | `oc-deepseek`, `oc-kimi`, `oc-glm`, `oc-qwen`, `oc-minimax` | opencode | one OpenRouter model each | consult | low |
 | `oc-free` | opencode | a free OpenRouter model | consult | free |
 | `oc-coder` | opencode | the builder picked by `bakeoff.py` | build | low |
-| `copilot-std` | copilot | Copilot's default | consult | scarce |
+| `copilot-std` | copilot | Copilot's default (family unknown; Ask rounds only) | consult | scarce |
+
+The full set of `--add-agent` lines is in [`SKILL.md`](skills/council/SKILL.md#named-agents); paste the ones you want. Council does not add them for you. For example:
 
 ```text
 python skills/council/scripts/runner.py setup --host claude --add-agent haiku --seat claude --model haiku --roles build --cost low
