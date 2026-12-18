@@ -111,7 +111,7 @@ class StagingTests(unittest.TestCase):
         big.write_text("x\n" * 1000, encoding="utf-8")
         os.symlink(big, work / "alias.txt")
         self.assertEqual(bakeoff.diff_lines(work, files), 1)
-        self.assertEqual(bakeoff.escaping_links(work), [str(work / "alias.txt")])
+        self.assertEqual(bakeoff.seats_new.escaping_symlinks(work), [str(work / "alias.txt")])
 
     def test_tests_run_with_a_trimmed_environment_and_a_throwaway_home(self):
         probe = ("import json, os, sys; print(json.dumps({k: v for k, v in os.environ.items()}))")
@@ -165,6 +165,27 @@ class RunTests(unittest.TestCase):
             boom = next(r for r in table["ranked"] if r["agent"] == "boom")
             self.assertFalse(boom["ok"])
             self.assertIn("fell over", boom["error"])
+
+    def test_tokens_are_summed_from_whatever_names_the_seat_uses_for_them(self):
+        shapes = ({"input": 10, "output": 5, "reasoning": 99}, {"input_tokens": 10, "output_tokens": 5, "cached": 7},
+                  {"cost_usd": 0.5, "turns": 3, "input_tokens": 10, "output_tokens": 5}, {"inputTokens": 10, "outputTokens": 5})
+        for used in shapes:
+            with self.subTest(usage=used), tempfile.TemporaryDirectory() as tmp:
+                reply = subprocess.CompletedProcess([], 0, stdout=json.dumps({"ok": True, "usage": used}) + "\n", stderr="")
+                with patch.object(bakeoff, "staging_copy", return_value={}), patch.object(bakeoff, "diff_lines", return_value=1), \
+                     patch.object(bakeoff, "tests_pass", return_value=True), \
+                     patch.object(bakeoff.subprocess, "run", return_value=reply):
+                    result = bakeoff.one("agent", Path(tmp), "brief.md", "true", Path(tmp), 60)
+                self.assertEqual(result["tokens"], 15)
+
+    def test_the_output_folder_follows_council_home_and_agent_names_use_the_rosters_rule(self):
+        self.assertIs(bakeoff.NAME, bakeoff.roster.NAME)
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = []
+            with patch.dict(os.environ, {"COUNCIL_HOME": str(Path(tmp) / "mine")}), \
+                 patch.object(bakeoff, "run", side_effect=lambda *args: seen.append(args[-1]) or {}):
+                bakeoff.main(["--repo", tmp, "--brief", "b.md", "--test", "true", "--agents", "oc-a"])
+            self.assertTrue(seen[0].is_relative_to(Path(tmp) / "mine" / "bakeoff"), seen)
 
     def test_a_task_whose_test_already_passes_is_not_run(self):
         with tempfile.TemporaryDirectory() as tmp:

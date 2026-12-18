@@ -22,7 +22,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import sys
@@ -32,10 +31,11 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import roster  # noqa: E402
 import seats_new  # noqa: E402
+import usage  # noqa: E402
 
-NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")     # the roster's rule for an agent name
-escaping_links = seats_new.escaping_symlinks
+NAME = roster.NAME     # the roster's rule for an agent name
 
 
 def _git_env():
@@ -147,9 +147,8 @@ def one(agent, repo, brief, test, root, timeout):
         result = json.loads(out.stdout.strip().splitlines()[-1])
     except (IndexError, ValueError):
         result = {"ok": False, "error": (out.stderr or out.stdout).strip()[-300:]}
-    usage = result.get("usage") or {}
-    tokens = sum(v for k, v in usage.items() if k in ("input", "output") and isinstance(v, (int, float)))
-    links = escaping_links(work)
+    tokens = usage._tokens(result.get("usage"))      # every seat's own names for input and output
+    links = seats_new.escaping_symlinks(work)
     # A guest-made link out of the folder: do not run its tests, which could follow it.
     passed = False if links else tests_pass(test, work, home=root / f"{agent}-home")
     return {"agent": agent, "ok": bool(result.get("ok")) and not links, "tests_passed": passed,
@@ -196,7 +195,7 @@ def main(argv=None):
         ap.error("--agents names no agent")
     print("This runs code the guest agents wrote (your test command executes it). Use a small project that "
           "holds nothing secret.", file=sys.stderr)
-    root = Path.home() / ".council" / "bakeoff" / time.strftime("%Y%m%d-%H%M%S")
+    root = usage.council_home() / "bakeoff" / time.strftime("%Y%m%d-%H%M%S")
     table = run(Path(a.repo).resolve(), str(Path(a.brief).resolve()), a.test, agents, a.timeout, root)
     print(json.dumps(table, indent=2))
     return 0 if not table.get("error") else 2
