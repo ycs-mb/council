@@ -1656,6 +1656,37 @@ class AgentSetupTests(unittest.TestCase):
             self.main("inspect", "--host", "claude", "--repo", str(repo), "--plan", str(plan), "--base", wt["base"])
         self.assertNotIn("council worktree", self.stderr)       # the project itself is not refused
 
+    def test_the_builder_of_a_council_worktree_never_inspects_it(self):
+        repo, _ = self.make_repo_with_worktree()
+        (Path(self.temp.name) / "config.json").write_text(json.dumps({"agents": {
+            "oc-coder": {"seat": "opencode", "model": "openrouter/qwen/qwen4-max", "roles": ["consult", "build"]},
+            "oc-other": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"}}}), encoding="utf-8")
+        built = runner.worktrees.create(repo, agent="oc-coder", label="feature", family="qwen")
+        plan = Path(self.temp.name) / "plan.md"
+        plan.write_text("# plan\n", encoding="utf-8")
+        flags = ("--host", "claude", "--repo", str(repo), "--plan", str(plan), "--base", built["base"])
+        with patch.object(runner, "cli_prefix", side_effect=runner.RunError("no CLI in this test")):
+            # no --builder: the builder is the agent recorded for the worktree, not the host
+            code, _ = self.main("inspect", "--inspector", "oc-coder", *flags)
+            self.assertEqual(code, 1)
+            self.assertIn("builder", self.stderr)
+            self.assertNotIn("no CLI", self.stderr)
+            # naming another builder does not hide who wrote the worktree
+            code, _ = self.main("inspect", "--builder", "claude", "--inspector", "oc-coder", *flags)
+            self.assertEqual(code, 1)
+            self.assertNotIn("no CLI", self.stderr)
+            # another family may inspect it, and a base nobody built on is not touched
+            code, out = self.main("inspect", "--inspector", "oc-other", "--model", "openrouter/z-ai/glm-5.4", *flags)
+            self.assertIn("no CLI", out)        # it got as far as starting the guest
+
+    def test_the_marker_names_who_built_the_worktree(self):
+        repo, _ = self.make_repo_with_worktree()
+        built = runner.worktrees.create(repo, agent="oc-coder", label="feature", family="qwen")
+        self.assertEqual((built["agent"], built["family"]), ("oc-coder", "qwen"))
+        found = runner.worktrees.builders_at(repo, built["base"])
+        self.assertIn(("oc-coder", "qwen"), [(b["agent"], b["family"]) for b in found])
+        self.assertEqual(runner.worktrees.builders_at(repo, "0" * 40), [])
+
     def test_worktrees_outside_a_repository_is_a_plain_error(self):
         plain = Path(self.temp.name) / "plain"
         plain.mkdir()

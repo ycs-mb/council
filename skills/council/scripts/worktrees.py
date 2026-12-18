@@ -75,7 +75,8 @@ def discard(wt: dict) -> str | None:
     return None
 
 
-def create(repo, *, agent: str, label: str, with_uncommitted: bool = False, planned: dict | None = None) -> dict:
+def create(repo, *, agent: str, label: str, with_uncommitted: bool = False, planned: dict | None = None,
+           family: str | None = None) -> dict:
     planned = planned or plan(repo, agent=agent, label=label)
     repo, path, branch, base = Path(planned["repo"]), Path(planned["path"]), planned["branch"], planned["base"]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -83,7 +84,10 @@ def create(repo, *, agent: str, label: str, with_uncommitted: bool = False, plan
     admin = _admin_for(_common_dir(repo), path)
     if admin is None:
         raise WorktreeError(f"git made {path} but its administrative folder cannot be found")
-    (admin / MARKER).write_text(json.dumps({"path": str(path), "branch": branch}), encoding="utf-8")
+    # Who builds here is recorded where a guest cannot reach, so the check that whoever writes never
+    # grades does not depend on anything the guest or a later caller says.
+    (admin / MARKER).write_text(json.dumps({"path": str(path), "branch": branch, "base": base,
+                                            "agent": agent, "family": family}), encoding="utf-8")
     copied, deleted, skipped = [], [], []
     if with_uncommitted:
         # What differs from HEAD (staged or not, renames as a delete plus an add) and what is untracked,
@@ -124,7 +128,7 @@ def create(repo, *, agent: str, label: str, with_uncommitted: bool = False, plan
                 continue
             copied.append(name)
     return {"path": str(path), "branch": branch, "base": base, "repo": str(repo),
-            "copied": copied, "deleted": deleted, "skipped": skipped}
+            "agent": agent, "family": family, "copied": copied, "deleted": deleted, "skipped": skipped}
 
 
 MARKER = "council-worktree"     # written inside the admin folder, which a guest cannot reach
@@ -145,6 +149,22 @@ def project_root(repo) -> Path:
     repo = refuse_council_worktree(repo)
     first = _git(repo, "worktree", "list", "--porcelain").splitlines()[0]
     return Path(first.removeprefix("worktree ")).resolve()
+
+
+def builders_at(repo, base: str) -> list[dict]:
+    """The council worktrees of this project that were made at commit `base`, newest first, as
+    {agent, family, branch, path} from the markers kept in git's own folder. Runs git only in the project."""
+    common = _common_dir(Path(repo))
+    found = []
+    for marker in (common / "worktrees").glob(f"*/{MARKER}"):
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            stamp = marker.stat().st_mtime_ns
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("base") == base and isinstance(data.get("agent"), str):
+            found.append((stamp, {k: data.get(k) for k in ("agent", "family", "branch", "path")}))
+    return [entry for _, entry in sorted(found, key=lambda x: x[0], reverse=True)]
 
 
 def _admin_for(common: Path, path: Path) -> Path | None:

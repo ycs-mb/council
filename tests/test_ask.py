@@ -1308,6 +1308,26 @@ class AskTests(unittest.TestCase):
             self.assertFalse(Path(str(call.kwargs.get("cwd") or ".")).resolve().is_relative_to(wt.resolve()),
                              call)
 
+    def test_the_worktree_marker_and_record_name_the_builder_and_its_family(self):
+        self.make_repo()
+        self.configure(agents={"oc-coder": {"seat": "opencode", "model": "openrouter/qwen/qwen4-max",
+                                            "roles": ["consult", "build"]}})
+        code, result = self.invoke("oc-coder", extra=["--write", "worktree"])
+        self.assert_answer(code, result)
+        self.assertEqual((result["worktree"]["agent"], result["worktree"]["family"]), ("oc-coder", "qwen"))
+        self.assertEqual(self.meta(result)["worktree"]["family"], "qwen")
+        (marker,) = (self.project / ".git" / "worktrees").glob("*/council-worktree")
+        recorded = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual((recorded["agent"], recorded["family"], recorded["base"]),
+                         ("oc-coder", "qwen", result["worktree"]["base"]))
+
+    def test_same_family_is_null_when_the_guests_family_is_unknown(self):
+        code, result = self.invoke("opencode", extra=["--host", "claude"])
+        self.assert_answer(code, result)
+        self.assertEqual(result["family"], "unknown")
+        self.assertIsNone(result["same_family"])
+        self.assertIn("family is unknown", result["warning"])
+
     def test_with_uncommitted_copies_the_projects_unsaved_files(self):
         self.make_repo()
         (self.project / "a.txt").write_text("2\n")

@@ -963,7 +963,8 @@ def work(a):
                 try:
                     meta["worktree"] = worktrees.create(meta["cwd"], agent=meta.get("agent") or seat,
                                                         label=a.label or brief_src.stem,
-                                                        with_uncommitted=a.with_uncommitted, planned=planned)
+                                                        with_uncommitted=a.with_uncommitted, planned=planned,
+                                                        family=meta.get("family"))
                 except worktrees.WorktreeError as e:
                     raise Fail(f"cannot make a worktree: {e}")
                 fresh_worktree = meta["worktree"]
@@ -1025,6 +1026,10 @@ def work(a):
 
         # The conversation can go on only if this round confirmed its session id.
         warning = r.get("warning")
+        if meta.get("family") == "unknown":
+            warning = "; ".join(filter(None, [warning, "the guest's model family is unknown, so whether it is the "
+                                                       "host's own family cannot be told (same_family is null); give the "
+                                                       "agent a model or a family"]))
         verdict = read_verdict(answer_text) if ok else None
         new_session = r.get("session_id")
         if ok and prev_session and new_session != prev_session:
@@ -1085,7 +1090,8 @@ def work(a):
     return {"ok": ok, "seat": seat, "agent": meta.get("agent"), "family": meta.get("family"),
             "round": n, "run_dir": str(run_dir),
             # True when the guest is the host's own family: a second look, not an outside view.
-            "same_family": bool(meta.get("host")) and
+            # None when the guest's family is not known: nobody can say whether it is the host's own.
+            "same_family": None if meta.get("family") == "unknown" else bool(meta.get("host")) and
                            plan_runner.roster.family_of(meta["host"]) == meta.get("family", seat),
             "answer": entry["answer"] if ok else None,
             "partial_answer": entry["answer"] if (not ok and has_answer) else None,

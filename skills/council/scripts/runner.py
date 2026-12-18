@@ -710,7 +710,12 @@ def run(args) -> int:
         except KeyError:
             ok = False
         reviewer = reviewer if ok else None
-    roles = resolve_roles(args.host, reviewer=reviewer, builder=args.builder,
+    # Council worktrees made at this base record who built in them. That builder is who the inspector
+    # must differ from, whatever --builder says, and it is the default when --builder is not given.
+    built_here = []
+    if args.mode == "inspect" and args.base:
+        built_here = worktrees.builders_at(repo, git(repo, "rev-parse", "--verify", args.base + "^{commit}").decode().strip())
+    roles = resolve_roles(args.host, reviewer=reviewer, builder=args.builder or (built_here[0]["agent"] if built_here else None),
                           inspector=args.inspector, config=config)
     agent = args.provider or (roles["builder"] if args.mode == "build" else
                               roles["inspector"] if args.mode == "inspect" else roles["reviewer"])
@@ -730,6 +735,11 @@ def run(args) -> int:
         raise RunError("Plan review must use another model family than the planner/host.")
     if args.mode == "inspect" and profile["family"] == builder_family and not same_family:
         raise RunError("Inspection must use another model family than the builder.")
+    if args.mode == "inspect" and not same_family:
+        for built in built_here:
+            if built["family"] not in (None, "unknown") and built["family"] == profile["family"]:
+                raise RunError(f"Inspection must use another model family than the builder: '{built['agent']}' "
+                               f"({built['family']}) built in a council worktree at this base, and '{agent}' is the same family.")
     if args.mode == "build" and agent != roles["builder"]:
         raise RunError("Build provider must match the builder. Use --builder to change both roles.")
     if args.mode == "build" and "build" not in profile["roles"]:

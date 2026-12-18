@@ -72,7 +72,7 @@ Run it in the background. Builds take longer than reviews; raise `--timeout` (se
 
 Whoever made a thing should not be the only one to check it. For a build that matters:
 
-- If a guest built it, you check it (above).
+- If a guest built it, you check it (above). To have a different seat check it with the runner, pass `--builder <the agent that built it>` (not the host): `runner.py inspect --builder <agent that built> --inspector <other agent> --repo <project> --plan <plan> --base <commit the worktree started from>`. The worktree records who built in it, so with `--base` at that commit the runner refuses an inspector of the same family, and uses the recorded builder when you leave `--builder` out; the host is never assumed to be the builder of a hand-off build.
 - If you built it, a guest checks it: a fresh read-only conversation, not the one that reviewed the plan, given the plan, the base commit and the diff, and asked for findings with file and line. For each finding, fix it or reject it with a reason. One re-check after fixes, then stop.
 - If you planned it and one guest built it, the best checker is a third family, which has seen neither. This is the default in the Loop when three seats are set up. Outside the Loop, a second guest still needs the user's word; suggest it in one line.
 - A checker always starts a fresh conversation. If its family has already taken part (as plan reviewer, say), tell the user it is not a cold read.
