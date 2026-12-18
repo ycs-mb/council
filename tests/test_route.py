@@ -545,5 +545,55 @@ class RouterSetupTests(unittest.TestCase):
         self.assertIn(route.KEY_ENV, self.stderr)         # a hint to set it; never its value
 
 
+class MaskingTests(unittest.TestCase):
+    SECRETS = {
+        "aws": "AKIAIOSFODNN7EXAMPLE",
+        "slack": "xoxb-123456789012-abcdefABCDEF",
+        "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        "gitlab": "glpat-abcdefghij0123456789",
+        "github": "ghp_abcdefghijklmnopqrstuvwxyz0123",
+        "openai-style": "sk-abcdefghijklmnop",
+        "basic": "Basic dXNlcjpwYXNzd29yZDEyMw==",
+        "bearer": "Bearer abc.def-123",
+        "assignment": "password=hunter2hunter2",
+    }
+
+    def test_each_kind_of_secret_is_masked(self):
+        for name, secret in self.SECRETS.items():
+            with self.subTest(kind=name):
+                text = route.redact(f"before {secret} after")
+                self.assertNotIn(secret.split()[-1], text)
+                self.assertIn("before", text)
+                self.assertIn("after", text)
+
+    def test_url_credentials_are_masked_but_the_host_stays(self):
+        text = route.redact("clone https://alice:s3cr3tpw@git.example.com/repo.git now")
+        self.assertNotIn("s3cr3tpw", text)
+        self.assertNotIn("alice", text)
+        self.assertIn("git.example.com/repo.git", text)
+
+    def test_a_private_key_block_is_masked_even_when_it_is_cut_off(self):
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+        whole = f"x -----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY----- y"
+        cut = f"x -----BEGIN PRIVATE KEY-----\n{body}\nmore"
+        for text in (whole, cut):
+            with self.subTest(text=text[:30]):
+                self.assertNotIn(body, route.redact(text))
+        self.assertTrue(route.redact(whole).endswith(" y"))
+
+    def test_the_literal_api_key_is_masked_wherever_it_appears(self):
+        with patch.dict(os.environ, {route.KEY_ENV: "plainkey-without-a-known-shape"}):
+            self.assertNotIn("plainkey-without", route.redact("use plainkey-without-a-known-shape here"))
+
+    def test_ordinary_prose_is_left_alone(self):
+        text = "Add a basic retry to fetch_user() and document the token bucket in README.md"
+        self.assertEqual(route.redact(text), text)
+
+    def test_the_usage_log_masks_the_same_shapes(self):
+        for name, secret in self.SECRETS.items():
+            with self.subTest(kind=name):
+                self.assertNotIn(secret.split()[-1], route.usage.SECRET.sub("[x]", f"error: {secret}"))
+
+
 if __name__ == "__main__":
     unittest.main()

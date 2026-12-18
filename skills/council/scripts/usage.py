@@ -21,8 +21,11 @@ QUOTA = re.compile(
 FIELDS = ("agent", "seat", "family", "model", "mode", "ok", "seconds", "error", "run_dir")
 # A CLI's stderr can echo a key or a token; mask the usual shapes before the error is written.
 SECRET = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|AIza[\w-]{20,})|"
-    r"(?i:bearer\s+\S+)|"
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|AIza[\w-]{20,}|"
+    r"AKIA[0-9A-Z]{16}|glpat-[\w-]{20,}|xox[abprs]-[\w-]+|eyJ[\w-]+\.[\w-]+\.[\w-]+)|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[^-]*-----|$)|"   # a block cut off at the end is masked too
+    r"(?<=://)[^/\s:@]+:[^@\s]+@|"                                          # user:password@ in a URL; the host stays
+    r"(?i:bearer\s+\S+)|\b[Bb][Aa][Ss][Ii][Cc]\s+(?=[A-Za-z0-9+/]*[A-Z0-9+/=])[A-Za-z0-9+/=]{8,}|"   # Basic <base64>; prose like "basic retry" is kept
     r"(?i:(?:api[_-]?key|token|secret|password)[\"']?\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|\S+)")
 
 

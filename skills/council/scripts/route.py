@@ -90,6 +90,9 @@ def redact(task: str) -> str:
     home = str(Path.home())
     if home and home != "/":
         text = text.replace(home, "~")
+    key = os.environ.get(KEY_ENV, "").strip()
+    if len(key) >= 8:                      # the key itself, whatever shape it has
+        text = text.replace(key, "[redacted]")
     return usage.SECRET.sub("[redacted]", text)[:MAX_TASK_CHARS]
 
 
