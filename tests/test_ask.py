@@ -1504,6 +1504,15 @@ class AskTests(unittest.TestCase):
         kept = next((self.home / "worktrees").glob("*"))
         self.assertIn(kept.as_posix(), result["error"])
 
+    def test_a_refusal_after_the_guest_ran_never_takes_its_worktree_away(self):
+        self.make_repo()
+        with patch.object(ask, "read_verdict", side_effect=ask.Fail("refused after the round")):
+            code, result = self.invoke("codex", extra=("--write", "worktree"))
+        self.assertEqual(code, 2)
+        self.assertIn("refused after the round", result["error"])
+        self.assertEqual(self.worktree_count(), 2)          # the project and the guest's worktree
+        self.assertTrue(self.invocation.exists(), "the guest did run")
+
     def test_a_guest_refused_at_launch_in_a_follow_up_takes_its_new_worktree_with_it(self):
         self.make_repo()
         _, first = self.invoke("codex", extra=("--write", "auto"))

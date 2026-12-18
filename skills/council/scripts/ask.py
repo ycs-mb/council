@@ -1003,6 +1003,8 @@ def work(a):
                     except Exception:
                         pass
             raise
+        # The guest has run in it (or at least was started): nothing after this point may discard the tree.
+        fresh_worktree = None
 
         answer_text = ""
         if files["answer"].is_file():
