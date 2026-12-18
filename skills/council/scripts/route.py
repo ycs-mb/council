@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import usage  # noqa: E402
 
 DEFAULT_BASE_URL = "https://api.typesafe.ai"
+ALLOWED_HOSTS = ("api.typesafe.ai", "api.us.typesafe.ai")
 DEFAULT_MODEL = "jev-1.14.0"
 DEFAULT_THRESHOLD = 0.8
 ENDPOINT = "/v1/systemone"
@@ -46,10 +47,17 @@ INSTRUCTIONS = {
 
 
 def validate_base_url(url) -> str:
-    """https anywhere, plain http only to this machine (a local test server). Returns the URL without a trailing slash."""
-    if not isinstance(url, str) or not url.strip():
+    """Where the API key may be sent: https to the TypeSafe API hosts, or plain http to this machine (a test server).
+
+    Whoever can write config.json must not be able to point the key elsewhere, so other hosts are refused here
+    and allowing one is a code change (ALLOWED_HOSTS). Any whitespace or control character is refused, so a
+    value cannot be read one way here and another way by the HTTP library. Returns the URL without a trailing slash.
+    """
+    if not isinstance(url, str) or not url:
         raise ValueError("router base URL must be a non-empty string")
-    parts = urllib.parse.urlsplit(url.strip())
+    if re.search(r"[\s\x00-\x1f\x7f]", url):
+        raise ValueError("router base URL must not contain spaces or control characters")
+    parts = urllib.parse.urlsplit(url)
     host = parts.hostname or ""
     try:
         port_ok = parts.port is None or 0 < parts.port < 65536
@@ -57,9 +65,10 @@ def validate_base_url(url) -> str:
         port_ok = False
     if not host or not port_ok or parts.username or parts.password or parts.query or parts.fragment:
         raise ValueError("router base URL must be a plain scheme://host[:port][/path] address")
-    if parts.scheme == "https" or (parts.scheme == "http" and _is_loopback(host)):
-        return url.strip().rstrip("/")
-    raise ValueError("router base URL must be https (http is allowed only for localhost or 127.0.0.1)")
+    if (parts.scheme == "https" and host in ALLOWED_HOSTS) or (parts.scheme == "http" and _is_loopback(host)):
+        return url.rstrip("/")
+    raise ValueError(f"router base URL not allowed: the API key is sent only to https://{' or https://'.join(ALLOWED_HOSTS)} "
+                     "(plain http only to localhost or 127.0.0.1); allowing another host needs a code change")
 
 
 def _is_loopback(host: str) -> bool:
@@ -207,7 +216,11 @@ def describe(config: dict) -> dict:
     cfg = settings(config)
     if cfg["backend"] != "jev":
         return {"backend": "host"}
-    return {**cfg, "key_set": bool(os.environ.get(KEY_ENV, "").strip())}
+    try:
+        base_url = validate_base_url(cfg["base_url"])
+    except ValueError:
+        base_url = "invalid"                # never echo a hand-edited value: it may hold credentials
+    return {**cfg, "base_url": base_url, "key_set": bool(os.environ.get(KEY_ENV, "").strip())}
 
 
 def route_task(task: str, agents: dict, role: str, cfg: dict, *, timeout: float | None = None) -> dict:

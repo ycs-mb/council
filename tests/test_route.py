@@ -127,10 +127,21 @@ class BaseUrlTests(unittest.TestCase):
     def test_everything_else_is_refused(self):
         for url in ("http://api.typesafe.ai", "http://127.0.0.1.evil.example", "http://localhost.evil.example",
                     "http://10.0.0.5", "http://[::1]:80", "file:///etc/passwd", "ftp://example.com", "javascript:alert(1)",
-                    "https://user:pw@example.com", "https://example.com?x=1", "https://example.com#f", "https://",
-                    "", "api.typesafe.ai", "https://example.com:99999", None, 5):
+                    "https://user:pw@example.com", "https://api.typesafe.ai@evil.example", "https://example.com?x=1", "https://example.com#f", "https://",
+                    "", "api.typesafe.ai", "https://api.typesafe.ai:99999", None, 5,
+                    "http://loc\talhost:9", "http://127.0.0.1\r\n", "http://127.0.0.1\r\nHost: x", " https://api.typesafe.ai",
+                    "https://api.typesafe.ai\n", "https://api.typesafe.ai/a b", "http://127.0.0.1:80\x00"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 route.validate_base_url(url)
+
+    def test_the_key_goes_only_to_typesafe_hosts(self):
+        for url in ("https://example.com", "https://evil.typesafe.ai", "https://api.typesafe.ai.evil.example",
+                    "https://typesafe.ai", "https://notapi.typesafe.ai",
+                    "https://openrouter.ai/api"):
+            with self.subTest(url=url), self.assertRaises(ValueError) as caught:
+                route.validate_base_url(url)
+            self.assertIn("api.typesafe.ai", str(caught.exception))
+        self.assertEqual(route.validate_base_url("https://API.typesafe.ai"), "https://API.typesafe.ai")
 
     def test_model_names(self):
         self.assertEqual(route.validate_model("jev-1.14.0"), "jev-1.14.0")
@@ -398,7 +409,7 @@ class CliTests(FakeServerCase):
         self.assertEqual(self.seen, {})
 
     def test_an_unsafe_base_url_in_config_is_never_called(self):
-        for url in ("http://example.com", "file:///etc/passwd", "http://127.0.0.1.evil.example"):
+        for url in ("http://example.com", "https://example.com", "file:///etc/passwd", "http://127.0.0.1.evil.example"):
             with self.subTest(url=url):
                 self.config(router="jev", router_base_url=url)
                 code, out = self.run_cli("--task", self.task_file("Fix a typo"), "--role", "build")
@@ -504,7 +515,7 @@ class RouterSetupTests(unittest.TestCase):
     def test_invalid_values_are_refused_and_nothing_is_saved(self):
         for extra in (("--router-threshold", "1.5"), ("--router-threshold", "-0.1"), ("--router-threshold", "nan"),
                       ("--router-threshold", "inf"), ("--router-threshold", "high"),
-                      ("--router-base-url", "http://example.com"), ("--router-base-url", "file:///etc/passwd"),
+                      ("--router-base-url", "http://example.com"), ("--router-base-url", "https://example.com"), ("--router-base-url", "file:///etc/passwd"),
                       ("--router-base-url", "https://user:pw@example.com"),
                       ("--router-model", "a b"), ("--router-model", ""), ("--router-model=-x",),
                       ("--router", "host", "--router-threshold", "0.5")):
@@ -536,6 +547,14 @@ class RouterSetupTests(unittest.TestCase):
         self.assertEqual(json.loads(self.main("agents")[1])["router"],
                          {"backend": "jev", "threshold": 0.9, "base_url": route.DEFAULT_BASE_URL,
                           "model": route.DEFAULT_MODEL, "key_set": True})
+
+    def test_a_hand_edited_base_url_is_shown_as_invalid_without_its_credentials(self):
+        for bad in ("https://user:pw-secret@example.com", "https://example.com", "http://example.com", 7):
+            with self.subTest(bad=bad):
+                self.path.write_text(json.dumps({"router": "jev", "router_base_url": bad}), encoding="utf-8")
+                code, out = self.main("agents")
+                self.assertEqual(json.loads(out)["router"]["base_url"], "invalid")
+                self.assertNotIn("pw-secret", out + self.stderr)
 
     def test_setup_does_not_read_or_echo_the_key(self):
         with patch.dict(os.environ):

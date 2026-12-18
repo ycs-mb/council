@@ -26,7 +26,7 @@ Claude Code running **Sonnet** is the only host and makes every decision. It wor
 | 1 | Profiles and the global roster in `~/.council/config.json` | — |
 | 2 | `opencode` (consult + build) and `copilot` (consult only) seats; Chinese-model profiles; builder bake-off | 1 |
 | 3 | Router: routing guidance for the host, usage log, `agents` view | 1 |
-| 3b | Optional Jev routing backend (`route.py --backend jev`) | 3, Jev API docs confirmed |
+| 3b | Optional Jev routing backend (backend set in config via `runner.py setup --router jev`; `route.py` proposes, the host decides) | 3, Jev API docs confirmed |
 | 4 | Workspace policy: `--write worktree`, `delegate_workspace`, worktree listing and prune | 1 |
 
 Each part is its own plan in `docs/superpowers/plans/` and its own PR from a branch off `feat/council-mesh`. Parts 3 and 4 can run in parallel once Part 1 merges.
