@@ -35,7 +35,7 @@ OpenCode is how Council reaches DeepSeek, Kimi, GLM, Qwen and MiniMax: the seat 
 
 ## Reviews
 
-This CLI has no schema flag, so `runner.py` asks for one JSON object in the reply, takes the last one with a `verdict`, and runs it through the same `validate_review` as the other seats. A reply that is not a valid review gets **one** retry in the same conversation with the reason; the record shows `retried: true`.
+This CLI has no schema flag, so `runner.py` asks for one JSON object in the reply, takes the reply as the review (the whole reply first, then the one object with a `verdict` found in it; two valid ones are refused), and runs it through the same `validate_review` as the other seats. A reply that is not a valid review gets **one** retry in the same conversation with the reason; the record shows `retried: true`.
 
 ## Speed and cost
 

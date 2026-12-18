@@ -4,7 +4,7 @@ Verified live on macOS with Copilot CLI 1.0.128 (2026-12-17): one read round (on
 
 **Consult only.** `ask.py` refuses `--write` for this seat and `runner.py` never builds with it. Copilot is a scarce, counted quota (a few free requests): use it when the user names it.
 
-Like OpenCode, it runs several model families, so a bare `copilot` seat has an unknown family and `runner.py` will not use it for a review. Give the agent a `family` in the roster (`--family gemini`, for instance) or a model Council can read the vendor from.
+Like OpenCode, it runs several model families, and its default `auto` may route to any vendor, so a bare `copilot` seat has an unknown family. `runner.py` will not use it to review or inspect without a model: give the agent a `model` (in the roster, or `--model`) whose vendor Council can read. A `family` on the agent only labels a model whose vendor Council cannot read; it never replaces the model, and the result is refused if the model that answers is not the one asked for.
 
 ## How the script calls it
 
@@ -28,7 +28,7 @@ JSON lines with a `type`: `session.start` (`data.sessionId`), `assistant.message
 
 ## Reviews
 
-As for OpenCode: one JSON object in the reply, taken from the last one with a `verdict`, validated, one retry in the same session.
+As for OpenCode: exactly one valid review object in the reply (the whole reply first, then the one object with a `verdict` found in it; two valid ones are refused), validated, one retry in the same session.
 
 ## Speed and cost
 
