@@ -170,3 +170,66 @@ def call_jev(body: dict, *, base_url: str, key, timeout: float = TIMEOUT):
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         inner = getattr(exc, "reason", exc)
         return None, "timeout" if isinstance(inner, TimeoutError) or isinstance(exc, TimeoutError) else "network error"
+
+
+def settings(config: dict) -> dict:
+    """The router settings in config.json, each one checked. A bad value falls back to its default."""
+    on = isinstance(config, dict) and config.get("router") == "jev"
+    threshold = config.get("router_threshold") if isinstance(config, dict) else None
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 <= threshold <= 1:
+        threshold = DEFAULT_THRESHOLD
+    get = config.get if isinstance(config, dict) else (lambda *_: None)
+    return {"backend": "jev" if on else "host", "threshold": threshold,
+            "base_url": get("router_base_url") or DEFAULT_BASE_URL, "model": get("router_model") or DEFAULT_MODEL}
+
+
+def describe(config: dict) -> dict:
+    """What `runner.py agents` shows: whether routing is on, and only whether a key is set, never the key."""
+    cfg = settings(config)
+    if cfg["backend"] != "jev":
+        return {"backend": "host"}
+    return {**cfg, "key_set": bool(os.environ.get(KEY_ENV, "").strip())}
+
+
+def route_task(task: str, agents: dict, role: str, cfg: dict, *, timeout: float | None = None) -> dict:
+    """Ask Jev about one piece of work. Always returns a result; a failure is {"fallback": "host"} with a reason."""
+    names = candidates(agents, role, task)
+    out = {"backend": "jev", "role": role, "candidates": names}
+    if not str(task).strip():
+        return {**out, **fallback("empty task")}
+    try:
+        model = validate_model(cfg["model"])
+    except ValueError:
+        return {**out, **fallback("bad model")}
+    reply, why = call_jev(build_request(task, agents, role, model=model), base_url=cfg["base_url"],
+                          key=os.environ.get(KEY_ENV), timeout=TIMEOUT if timeout is None else timeout)
+    if reply is None:
+        return {**out, **fallback(why)}
+    return {**out, **interpret(reply, ["host", *names], cfg["threshold"]), "model": model}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Propose an agent for one piece of work. The host decides.")
+    ap.add_argument("--task", required=True, help="the piece of work in plain words, or - to read it from standard input")
+    ap.add_argument("--role", choices=("build", "consult"), required=True)
+    a = ap.parse_args(argv)
+    task = sys.stdin.read() if a.task == "-" else a.task
+    out = {"backend": "host", "role": a.role, "candidates": [], "route": None, "confidence": None, "fallback": "host"}
+    try:
+        import runner                       # same folder: the roster and today's usage
+        config = runner.load_config()
+        cfg = settings(config)
+        agents = runner.agents_report()["agents"]
+        out["candidates"] = candidates(agents, a.role, task)
+        if cfg["backend"] == "jev":
+            out = route_task(task, agents, a.role, cfg)
+        else:
+            out["reason"] = "router off"
+    except Exception:                       # never let a router problem reach the host as a crash
+        out = {**out, **fallback("internal error")}
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

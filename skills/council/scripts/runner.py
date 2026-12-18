@@ -23,6 +23,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import roster  # noqa: E402
+import route  # noqa: E402
 import seats_new  # noqa: E402
 import usage  # noqa: E402
 import worktrees  # noqa: E402
@@ -1066,9 +1067,49 @@ def seats_report(host: str | None) -> dict:
             "same_family_fallback": fallback}
 
 
+def router_flags(args) -> tuple:
+    return (("--router", args.router), ("--router-threshold", args.router_threshold),
+            ("--router-base-url", args.router_base_url), ("--router-model", args.router_model))
+
+
+def apply_router(config: dict, args) -> bool:
+    """Save the optional routing backend's settings. The API key is never stored: it lives in JEV_API_KEY."""
+    given = [flag for flag, value in router_flags(args) if value is not None]
+    if not given:
+        return False
+    if args.router == "host":
+        if len(given) > 1:
+            raise RunError("setup: --router host turns the routing backend off and takes no other router flag.")
+        for key in ("router", "router_threshold", "router_base_url", "router_model"):
+            config.pop(key, None)
+        return True
+    try:
+        if args.router_threshold is not None:
+            threshold = float(args.router_threshold)
+            if not 0 <= threshold <= 1:                      # also false for nan
+                raise ValueError
+            config["router_threshold"] = threshold
+    except ValueError:
+        raise RunError("setup: --router-threshold must be a number from 0 to 1 (router).") from None
+    try:
+        if args.router_base_url is not None:
+            config["router_base_url"] = route.validate_base_url(args.router_base_url)
+        if args.router_model is not None:
+            config["router_model"] = route.validate_model(args.router_model)
+    except ValueError as exc:
+        raise RunError(f"setup: {exc} (router).") from None
+    if args.router:
+        config["router"] = args.router
+        if not os.environ.get(route.KEY_ENV, "").strip():
+            print(f"claudex-loop: the Jev router reads its key from {route.KEY_ENV} in the environment, which is not "
+                  "set; until it is, every route falls back to the host.", file=sys.stderr)
+    return True
+
+
 def save_setup(args) -> dict:
     guest = args.default_guest
     config = load_config(for_update=True)
+    routed = apply_router(config, args)
     if args.delegate_workspace:
         config["delegate_workspace"] = args.delegate_workspace
         if not (guest or args.seats or args.build_connectors or args.windows_claude_login is not None):
@@ -1085,6 +1126,10 @@ def save_setup(args) -> dict:
             config.setdefault("version", 1)
             save_config(config)
             return config
+    if routed and not (guest or args.seats or args.build_connectors):
+        config.setdefault("version", 1)          # router settings alone keep the existing lineup
+        save_config(config)
+        return config
     if not guest:
         raise RunError("setup needs --default-guest: another provider, or the host's own family for a "
                        "fresh copy of the same tool.")
@@ -1129,7 +1174,8 @@ def save_agent(args) -> dict:
     mixed = [flag for flag, value in (("--default-guest", args.default_guest), ("--seats", args.seats),
                                       ("--build-connectors", args.build_connectors),
                                       ("--windows-claude-login", args.windows_claude_login),
-                                      ("--delegate-workspace", args.delegate_workspace)) if value is not None]
+                                      ("--delegate-workspace", args.delegate_workspace)) + router_flags(args)
+             if value is not None]
     if mixed:
         raise RunError(f"setup: {', '.join(mixed)} cannot be combined with --add-agent or --remove-agent, "
                        "which change only the roster. Run them as separate setup calls.")
@@ -1184,7 +1230,7 @@ def agents_report() -> dict:
         listed[name] = info
     return {"config_path": str(council_home() / "config.json"),
             "seats": {s: {"name": i["name"], "family": i["family"]} for s, i in roster.SEATS.items()},
-            "agents": listed, "seat_quota_hit": seat_hit, "seats_today": {s: today.get(s, {}) for s in roster.SEATS},
+            "router": route.describe(config), "agents": listed, "seat_quota_hit": seat_hit, "seats_today": {s: today.get(s, {}) for s in roster.SEATS},
             "skipped": roster.check_agents(config)[1]}
 
 
@@ -1207,6 +1253,11 @@ def main(argv=None) -> int:
                         help="worktrees --prune: actually remove them, after the user has confirmed the list.")
     parser.add_argument("--build-connectors", choices=("on", "off"),
                         help="setup: whether a guest that builds gets the user's MCP servers and connectors.")
+    parser.add_argument("--router", choices=("host", "jev"),
+                        help="setup: who proposes routes: the host alone (default), or the optional Jev backend.")
+    parser.add_argument("--router-threshold", help="setup: lowest confidence from 0 to 1 at which a Jev route is proposed (default 0.8).")
+    parser.add_argument("--router-base-url", help="setup: Jev API address (https; http only to localhost).")
+    parser.add_argument("--router-model", help="setup: Jev model id (default jev-1.14.0).")
     parser.add_argument("--seats", help="setup: comma-separated providers that take part (default: installed).")
     parser.add_argument("--add-agent", type=str.lower, help="setup: add or replace a named agent in the roster.")
     parser.add_argument("--remove-agent", type=str.lower, help="setup: remove a named agent from the roster.")
@@ -1241,6 +1292,8 @@ def main(argv=None) -> int:
             raise RunError("Timeout must be positive.")
         if args.windows_claude_login is not None and args.mode != "setup":
             raise RunError("Use setup to save the Windows Claude login preference.")
+        if any(v is not None for _, v in router_flags(args)) and args.mode != "setup":
+            raise RunError("Use setup to save the routing backend settings.")
         if args.delegate_workspace and args.mode != "setup":
             raise RunError("Use setup to save the delegated-build workspace preference.")
         if (args.prune or args.yes) and args.mode != "worktrees":

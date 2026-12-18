@@ -1,9 +1,13 @@
 """route.py: Jev routing backend. No real network calls: a local fake server on 127.0.0.1 only."""
+import contextlib
 import importlib.util
+import io
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -14,6 +18,11 @@ SPEC = importlib.util.spec_from_file_location("route", ROOT / "skills/council/sc
 route = importlib.util.module_from_spec(SPEC)
 with patch.object(sys, "path", sys.path.copy()):
     SPEC.loader.exec_module(route)
+
+RUNNER_SPEC = importlib.util.spec_from_file_location("runner_for_route", ROOT / "skills/council/scripts/runner.py")
+runner = importlib.util.module_from_spec(RUNNER_SPEC)
+RUNNER_SPEC.loader.exec_module(runner)
+KEY = "sk-jevtest-0123456789abcdef"
 
 AGENTS = {
     "haiku": {"seat": "claude", "roles": ["build"], "cost": "low", "good_for": ["docs", "typos"], "available": True},
@@ -161,7 +170,7 @@ class FakeServerCase(unittest.TestCase):
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
 
         def stop():
@@ -220,6 +229,246 @@ class CallTests(FakeServerCase):
         for mode in ("500", "garbage", "redirect"):
             self.mode = mode
             self.assertNotIn("k-123", json.dumps(self.call()))
+
+
+CONFIG = {"version": 1, "agents": {
+    "haiku": {"seat": "claude", "model": "haiku", "roles": ["build"], "cost": "low", "good_for": ["docs"]},
+    "codex-fast": {"seat": "codex", "roles": ["build", "consult"], "cost": "free", "good_for": ["tests"]},
+    "oc-kimi": {"seat": "opencode", "model": "openrouter/moonshotai/kimi-k3.1-pro", "roles": ["consult"],
+                "cost": "low", "good_for": ["review"]}}}
+
+
+class CliTests(FakeServerCase):
+    def setUp(self):
+        super().setUp()
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        patcher = patch.dict(os.environ, {"COUNCIL_HOME": self.home.name, route.KEY_ENV: KEY})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def config(self, **router):
+        cfg = {**CONFIG, **router}
+        (Path(self.home.name) / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = route.main(list(argv))
+        self.assertNotIn(KEY, out.getvalue() + err.getvalue())
+        return code, json.loads(out.getvalue())
+
+    def jev(self, **extra):
+        self.config(router="jev", router_base_url=self.url, router_model="jev-1.14.0", router_threshold=0.8, **extra)
+
+    def test_off_by_default_makes_no_call_and_lists_candidates(self):
+        self.config()
+        with patch.object(route, "call_jev", side_effect=AssertionError("network")):
+            code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+        self.assertEqual(code, 0)
+        self.assertEqual((out["backend"], out["route"], out["fallback"]), ("host", None, "host"))
+        self.assertEqual(out["candidates"], ["codex-fast", "haiku"])
+
+    def test_jev_proposes_a_route(self):
+        self.jev()
+        code, out = self.run_cli("--task", "Fix a typo in the README", "--role", "build")
+        self.assertEqual(code, 0)
+        self.assertEqual((out["backend"], out["route"], out["fallback"], out["confidence"]), ("jev", "haiku", None, 0.9))
+        self.assertEqual(self.seen["auth"], f"Bearer {KEY}")
+        self.assertEqual(self.seen["path"], "/v1/systemone")
+        self.assertEqual(self.seen["body"]["model"], "jev-1.14.0")
+        criteria = self.seen["body"]["questions"]["route"]["criteria"]
+        self.assertEqual(sorted(criteria), ["codex-fast", "haiku", "host"])
+
+    def test_agents_whose_quota_ran_out_today_are_not_offered(self):
+        self.jev()
+        route.usage.record({"agent": "codex-fast", "seat": "codex", "ok": False, "error": "quota"},
+                           quota_text="rate limit exceeded")
+        self.run_cli("--task", "Add a test", "--role", "build")
+        self.assertEqual(sorted(self.seen["body"]["questions"]["route"]["criteria"]), ["haiku", "host"])
+
+    def test_consult_role_offers_consult_agents(self):
+        self.jev()
+        self.run_cli("--task", "Review this diff", "--role", "consult")
+        self.assertEqual(sorted(self.seen["body"]["questions"]["route"]["criteria"]), ["codex-fast", "host", "oc-kimi"])
+
+    def test_the_request_never_carries_the_key_the_home_folder_or_the_config(self):
+        self.jev()
+        task = f"Edit {Path.home()}/proj/a.py and token={KEY}"
+        self.run_cli("--task", task, "--role", "build")
+        wire = json.dumps(self.seen["body"])
+        for private in (KEY, str(Path.home()), self.home.name, "version"):
+            self.assertNotIn(private, wire)
+
+    def test_a_route_that_is_not_in_the_roster_falls_back(self):
+        self.jev()
+        self.mode = "ok"           # the fake answers "haiku"; for a consult role haiku is not a candidate
+        code, out = self.run_cli("--task", "Review this", "--role", "consult")
+        self.assertEqual((code, out["route"], out["fallback"]), (0, None, "host"))
+
+    def test_every_failure_falls_back_to_host_with_exit_zero(self):
+        self.jev()
+        for mode in ("500", "401", "429", "garbage", "redirect"):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+                self.assertEqual((code, out["route"], out["fallback"]), (0, None, "host"))
+                self.assertTrue(out["reason"])
+
+    def test_a_slow_router_does_not_hold_the_host(self):
+        self.jev()
+        self.mode = "slow"
+        start = time.monotonic()
+        with patch.object(route, "TIMEOUT", 0.5):
+            code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+        self.assertLess(time.monotonic() - start, 2.5)
+        self.assertEqual((out["fallback"], out["reason"]), ("host", "timeout"))
+
+    def test_no_key_means_no_call(self):
+        self.jev()
+        with patch.dict(os.environ):
+            os.environ.pop(route.KEY_ENV)
+            code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+        self.assertEqual((out["fallback"], out["reason"]), ("host", "no key"))
+        self.assertEqual(self.seen, {})
+
+    def test_a_key_in_config_json_is_ignored(self):
+        self.jev(key=KEY, jev_api_key=KEY)
+        with patch.dict(os.environ):
+            os.environ.pop(route.KEY_ENV)
+            code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+        self.assertEqual(out["reason"], "no key")
+        self.assertEqual(self.seen, {})
+
+    def test_an_unsafe_base_url_in_config_is_never_called(self):
+        for url in ("http://example.com", "file:///etc/passwd", "http://127.0.0.1.evil.example"):
+            with self.subTest(url=url):
+                self.config(router="jev", router_base_url=url)
+                code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+                self.assertEqual((out["fallback"], out["reason"]), ("host", "bad base url"))
+        self.assertEqual(self.seen, {})
+
+    def test_bad_threshold_or_model_in_config_cannot_break_it(self):
+        self.config(router="jev", router_base_url=self.url, router_threshold="high", router_model="a b")
+        code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+        self.assertEqual((code, out["fallback"]), (0, "host"))
+        self.config(router="jev", router_base_url=self.url, router_threshold=7)
+        code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+        self.assertEqual(out["route"], "haiku")        # an invalid threshold uses the 0.8 default
+
+    def test_an_empty_task_makes_no_call(self):
+        self.jev()
+        code, out = self.run_cli("--task", "   ", "--role", "build")
+        self.assertEqual((out["fallback"], out["reason"]), ("host", "empty task"))
+        self.assertEqual(self.seen, {})
+
+    def test_task_can_come_from_standard_input(self):
+        self.jev()
+        with patch.object(sys, "stdin", io.StringIO("Fix a typo\n")):
+            code, out = self.run_cli("--task", "-", "--role", "build")
+        self.assertEqual(out["route"], "haiku")
+        self.assertIn("Fix a typo", self.seen["body"]["state"])
+
+    def test_an_unexpected_error_still_prints_a_host_fallback(self):
+        self.jev()
+        with patch.object(route.usage, "summary", side_effect=RuntimeError("boom")):
+            code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+        self.assertEqual((code, out["fallback"]), (0, "host"))
+
+
+class RouterSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        patcher = patch.dict(os.environ, {"COUNCIL_HOME": self.home.name, route.KEY_ENV: KEY})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.path = Path(self.home.name) / "config.json"
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = runner.main(list(argv))
+            except SystemExit as exc:
+                code = exc.code
+        self.stderr = err.getvalue()
+        self.assertNotIn(KEY, out.getvalue() + self.stderr)
+        return code, out.getvalue()
+
+    def saved(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_setup_saves_the_router_settings_and_no_key(self):
+        code, _ = self.main("setup", "--host", "claude", "--router", "jev", "--router-threshold", "0.85",
+                            "--router-base-url", "http://127.0.0.1:8123/", "--router-model", "jev-1.14.0")
+        self.assertEqual(code, 0)
+        cfg = self.saved()
+        self.assertEqual((cfg["router"], cfg["router_threshold"], cfg["router_base_url"], cfg["router_model"]),
+                         ("jev", 0.85, "http://127.0.0.1:8123", "jev-1.14.0"))
+        self.assertNotIn(KEY, self.path.read_text(encoding="utf-8"))
+
+    def test_router_alone_keeps_the_rest_of_the_config(self):
+        self.path.write_text(json.dumps(CONFIG), encoding="utf-8")
+        self.assertEqual(self.main("setup", "--host", "claude", "--router", "jev")[0], 0)
+        cfg = self.saved()
+        self.assertEqual(sorted(cfg["agents"]), ["codex-fast", "haiku", "oc-kimi"])
+        self.assertEqual(cfg["router"], "jev")
+        self.assertNotIn("router_base_url", cfg)
+
+    def test_threshold_alone_updates_just_the_threshold(self):
+        self.main("setup", "--host", "claude", "--router", "jev", "--router-model", "jev-preview")
+        self.main("setup", "--host", "claude", "--router-threshold", "0.9")
+        cfg = self.saved()
+        self.assertEqual((cfg["router"], cfg["router_model"], cfg["router_threshold"]), ("jev", "jev-preview", 0.9))
+
+    def test_router_host_switches_it_off_and_drops_the_settings(self):
+        self.main("setup", "--host", "claude", "--router", "jev", "--router-threshold", "0.9")
+        self.assertEqual(self.main("setup", "--host", "claude", "--router", "host")[0], 0)
+        self.assertFalse([k for k in self.saved() if k.startswith("router")])
+
+    def test_invalid_values_are_refused_and_nothing_is_saved(self):
+        for extra in (("--router-threshold", "1.5"), ("--router-threshold", "-0.1"), ("--router-threshold", "nan"),
+                      ("--router-threshold", "inf"), ("--router-threshold", "high"),
+                      ("--router-base-url", "http://example.com"), ("--router-base-url", "file:///etc/passwd"),
+                      ("--router-base-url", "https://user:pw@example.com"),
+                      ("--router-model", "a b"), ("--router-model", ""), ("--router-model=-x",),
+                      ("--router", "host", "--router-threshold", "0.5")):
+            with self.subTest(extra=extra):
+                code, _ = self.main("setup", "--host", "claude", *extra)
+                self.assertEqual(code, 1)
+                self.assertIn("router", self.stderr)
+        self.assertFalse(self.path.exists())
+
+    def test_router_flags_do_not_combine_with_roster_changes(self):
+        for extra in (("--add-agent", "a", "--seat", "codex", "--router", "jev"),
+                      ("--add-agent", "a", "--seat", "codex", "--router-threshold", "0.9"),
+                      ("--remove-agent", "a", "--router-model", "jev-preview"),
+                      ("--remove-agent", "a", "--router-base-url", "https://api.typesafe.ai")):
+            with self.subTest(extra=extra):
+                code, _ = self.main("setup", "--host", "claude", *extra)
+                self.assertEqual(code, 1)
+                self.assertIn("cannot be combined", self.stderr)
+        self.assertFalse(self.path.exists())
+
+    def test_router_flags_belong_to_setup(self):
+        code, _ = self.main("agents", "--router", "jev")
+        self.assertEqual(code, 1)
+        self.assertIn("setup", self.stderr)
+
+    def test_the_agents_view_says_whether_the_router_is_on(self):
+        self.assertEqual(json.loads(self.main("agents")[1])["router"], {"backend": "host"})
+        self.main("setup", "--host", "claude", "--router", "jev", "--router-threshold", "0.9")
+        self.assertEqual(json.loads(self.main("agents")[1])["router"],
+                         {"backend": "jev", "threshold": 0.9, "base_url": route.DEFAULT_BASE_URL,
+                          "model": route.DEFAULT_MODEL, "key_set": True})
+
+    def test_setup_does_not_read_or_echo_the_key(self):
+        with patch.dict(os.environ):
+            os.environ.pop(route.KEY_ENV)
+            code, out = self.main("setup", "--host", "claude", "--router", "jev")
+        self.assertEqual(code, 0)
+        self.assertIn(route.KEY_ENV, self.stderr)         # a hint to set it; never its value
 
 
 if __name__ == "__main__":
