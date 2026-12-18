@@ -48,7 +48,7 @@ Prefer `free`, then `low`. `premium` and `scarce` agents need a reason in the ro
 
 ## 7. Parallel work
 
-Pieces that touch different files can run at once, each in its own worktree (Part 4; until that exists, one writer at a time). Two writers never share a file.
+Pieces that touch different files can run at once, each in its own `--write worktree`. Two writers never share a file.
 
 ## 8. The two approval points
 

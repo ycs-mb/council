@@ -1,6 +1,6 @@
 # Routing samples
 
-Twelve tasks with the class of agent the rules in [routing.md](routing.md) should pick. They check that the rules say what we mean, and later they are the test set for comparing a routing backend (Part 3b) with the host's own judgement. The expected value is a class of agent, not a name: any roster agent of that class is a correct answer.
+Twelve tasks with the class of agent the rules in [routing.md](routing.md) should pick. They check that the rules say what we mean, and later they are the test set for comparing the routing backend with the host's own judgement. The expected value is a class of agent, not a name: any roster agent of that class is a correct answer.
 
 "Rule" is the number in section 3 of routing.md, or the section for reviews and availability.
 

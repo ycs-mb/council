@@ -86,7 +86,7 @@ When work has several pieces, or the user says `/council agents`, `/council rout
 
 - `/council agents`: run `python SCRIPTS/runner.py agents` and show a table of each agent with its seat, model, family, roles, cost, `good_for`, today's calls and whether it is available. List `skipped` entries with their errors.
 - `/council route <task>`: a dry run. Split the task, write one routing line per piece, and stop. No agent is called.
-- `/council build <task>`: consult, then route, then get one yes on the routing plan, then build the pieces (in parallel where they touch different files, after Part 4; one writer at a time until then), then cross-review each by another family, then ask before each merge.
+- `/council build <task>`: consult, then route, then get one yes on the routing plan, then build the pieces (in parallel where they touch different files, each in its own `--write worktree`; two writers never share a file), then cross-review each by another family, then ask before each merge.
 
 ## The four levels
 
