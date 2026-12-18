@@ -61,11 +61,15 @@ Consult-only rounds need no approval.
 
 Off by default. When `runner.py agents` shows `"router": {"backend": "jev", ...}`, a fast, cheap API (Jev) can propose a route for each piece, so the host spends fewer tokens on routine routing. It never decides. `"key_set": false` means the key is missing, so every call will simply fall back.
 
-For each piece the host has already split off (section 2), run:
+For each piece the host has already split off (section 2), pass the text to `route.py` through standard input with a quoted heredoc, or write it to a file and give the path. Never put the text itself on the command line: a shell would expand `$(...)` and backticks in it, and every user on the machine could read it in the process list.
 
 ```
-python SCRIPTS/route.py --task "<the piece, in plain words>" --role build|consult
+python SCRIPTS/route.py --task - --role build|consult <<'EOF'
+<the piece, in plain words>
+EOF
 ```
+
+(The quotes around `EOF` matter: they stop the shell from expanding anything inside.) `--task <file>` works the same way and is the right form when the piece already sits in a file.
 
 It prints one JSON line: `route` (an agent name, `host`, or `null`), `confidence`, `fallback` (`"host"` or `null`), `candidates`, and a `reason` when there is no route.
 

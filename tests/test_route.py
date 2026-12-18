@@ -310,20 +310,25 @@ class CliTests(FakeServerCase):
         self.assertNotIn(KEY, out.getvalue() + err.getvalue())
         return code, json.loads(out.getvalue())
 
+    def task_file(self, text):
+        path = Path(self.home.name) / f"task-{len(list(Path(self.home.name).glob('task-*')))}.txt"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
     def jev(self, **extra):
         self.config(router="jev", router_base_url=self.url, router_model="jev-1.14.0", router_threshold=0.8, **extra)
 
     def test_off_by_default_makes_no_call_and_lists_candidates(self):
         self.config()
         with patch.object(route, "call_jev", side_effect=AssertionError("network")):
-            code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+            code, out = self.run_cli("--task", self.task_file("Fix a typo"), "--role", "build")
         self.assertEqual(code, 0)
         self.assertEqual((out["backend"], out["route"], out["fallback"]), ("host", None, "host"))
         self.assertEqual(out["candidates"], ["codex-fast", "haiku"])
 
     def test_jev_proposes_a_route(self):
         self.jev()
-        code, out = self.run_cli("--task", "Fix a typo in the README", "--role", "build")
+        code, out = self.run_cli("--task", self.task_file("Fix a typo in the README"), "--role", "build")
         self.assertEqual(code, 0)
         self.assertEqual((out["backend"], out["route"], out["fallback"], out["confidence"]), ("jev", "haiku", None, 0.9))
         self.assertEqual(self.seen["auth"], f"Bearer {KEY}")
@@ -336,18 +341,18 @@ class CliTests(FakeServerCase):
         self.jev()
         route.usage.record({"agent": "codex-fast", "seat": "codex", "ok": False, "error": "quota"},
                            quota_text="rate limit exceeded")
-        self.run_cli("--task", "Add a test", "--role", "build")
+        self.run_cli("--task", self.task_file("Add a test"), "--role", "build")
         self.assertEqual(sorted(self.seen["body"]["questions"]["route"]["criteria"]), ["haiku", "host"])
 
     def test_consult_role_offers_consult_agents(self):
         self.jev()
-        self.run_cli("--task", "Review this diff", "--role", "consult")
+        self.run_cli("--task", self.task_file("Review this diff"), "--role", "consult")
         self.assertEqual(sorted(self.seen["body"]["questions"]["route"]["criteria"]), ["codex-fast", "host", "oc-kimi"])
 
     def test_the_request_never_carries_the_key_the_home_folder_or_the_config(self):
         self.jev()
         task = f"Edit {Path.home()}/proj/a.py and token={KEY}"
-        self.run_cli("--task", task, "--role", "build")
+        self.run_cli("--task", self.task_file(task), "--role", "build")
         wire = json.dumps(self.seen["body"])
         for private in (KEY, str(Path.home()), self.home.name, "version"):
             self.assertNotIn(private, wire)
@@ -355,7 +360,7 @@ class CliTests(FakeServerCase):
     def test_a_route_that_is_not_in_the_roster_falls_back(self):
         self.jev()
         self.mode = "ok"           # the fake answers "haiku"; for a consult role haiku is not a candidate
-        code, out = self.run_cli("--task", "Review this", "--role", "consult")
+        code, out = self.run_cli("--task", self.task_file("Review this"), "--role", "consult")
         self.assertEqual((code, out["route"], out["fallback"]), (0, None, "host"))
 
     def test_every_failure_falls_back_to_host_with_exit_zero(self):
@@ -363,7 +368,7 @@ class CliTests(FakeServerCase):
         for mode in ("500", "401", "429", "garbage", "redirect"):
             with self.subTest(mode=mode):
                 self.mode = mode
-                code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+                code, out = self.run_cli("--task", self.task_file("Fix a typo"), "--role", "build")
                 self.assertEqual((code, out["route"], out["fallback"]), (0, None, "host"))
                 self.assertTrue(out["reason"])
 
@@ -372,7 +377,7 @@ class CliTests(FakeServerCase):
         self.mode = "slow"
         start = time.monotonic()
         with patch.object(route, "TIMEOUT", 0.5):
-            code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+            code, out = self.run_cli("--task", self.task_file("Fix a typo"), "--role", "build")
         self.assertLess(time.monotonic() - start, 2.5)
         self.assertEqual((out["fallback"], out["reason"]), ("host", "timeout"))
 
@@ -380,7 +385,7 @@ class CliTests(FakeServerCase):
         self.jev()
         with patch.dict(os.environ):
             os.environ.pop(route.KEY_ENV)
-            code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+            code, out = self.run_cli("--task", self.task_file("Fix a typo"), "--role", "build")
         self.assertEqual((out["fallback"], out["reason"]), ("host", "no key"))
         self.assertEqual(self.seen, {})
 
@@ -388,7 +393,7 @@ class CliTests(FakeServerCase):
         self.jev(key=KEY, jev_api_key=KEY)
         with patch.dict(os.environ):
             os.environ.pop(route.KEY_ENV)
-            code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+            code, out = self.run_cli("--task", self.task_file("Fix a typo"), "--role", "build")
         self.assertEqual(out["reason"], "no key")
         self.assertEqual(self.seen, {})
 
@@ -396,21 +401,38 @@ class CliTests(FakeServerCase):
         for url in ("http://example.com", "file:///etc/passwd", "http://127.0.0.1.evil.example"):
             with self.subTest(url=url):
                 self.config(router="jev", router_base_url=url)
-                code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+                code, out = self.run_cli("--task", self.task_file("Fix a typo"), "--role", "build")
                 self.assertEqual((out["fallback"], out["reason"]), ("host", "bad base url"))
         self.assertEqual(self.seen, {})
 
     def test_bad_threshold_or_model_in_config_cannot_break_it(self):
         self.config(router="jev", router_base_url=self.url, router_threshold="high", router_model="a b")
-        code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+        code, out = self.run_cli("--task", self.task_file("Fix a typo"), "--role", "build")
         self.assertEqual((code, out["fallback"]), (0, "host"))
         self.config(router="jev", router_base_url=self.url, router_threshold=7)
-        code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+        code, out = self.run_cli("--task", self.task_file("Fix a typo"), "--role", "build")
         self.assertEqual(out["route"], "haiku")        # an invalid threshold uses the 0.8 default
+
+    def test_a_shell_looking_task_is_data(self):
+        self.jev()
+        marker = Path(self.home.name) / "pwned"
+        text = f"Fix $(touch {marker}) and `touch {marker}`; echo $HOME\n"
+        code, out = self.run_cli("--task", self.task_file(text), "--role", "build")
+        self.assertEqual(out["route"], "haiku")
+        self.assertIn("$(touch", self.seen["body"]["state"])
+        self.assertFalse(marker.exists())
+
+    def test_a_task_that_is_not_a_file_is_never_sent_as_text(self):
+        self.jev()
+        for value in ("$(touch /tmp/x)", "Fix a typo", str(Path(self.home.name))):
+            with self.subTest(value=value):
+                code, out = self.run_cli("--task", value, "--role", "build")
+                self.assertEqual((code, out["fallback"], out["reason"]), (0, "host", "cannot read task"))
+        self.assertEqual(self.seen, {})
 
     def test_an_empty_task_makes_no_call(self):
         self.jev()
-        code, out = self.run_cli("--task", "   ", "--role", "build")
+        code, out = self.run_cli("--task", self.task_file("   "), "--role", "build")
         self.assertEqual((out["fallback"], out["reason"]), ("host", "empty task"))
         self.assertEqual(self.seen, {})
 
@@ -424,7 +446,7 @@ class CliTests(FakeServerCase):
     def test_an_unexpected_error_still_prints_a_host_fallback(self):
         self.jev()
         with patch.object(route.usage, "summary", side_effect=RuntimeError("boom")):
-            code, out = self.run_cli("--task", "Fix a typo", "--role", "build")
+            code, out = self.run_cli("--task", self.task_file("Fix a typo"), "--role", "build")
         self.assertEqual((code, out["fallback"]), (0, "host"))
 
 

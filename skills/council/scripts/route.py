@@ -224,13 +224,28 @@ def route_task(task: str, agents: dict, role: str, cfg: dict, *, timeout: float 
     return {**out, **interpret(reply, ["host", *names], cfg["threshold"]), "model": model}
 
 
+def read_task(source: str) -> str:
+    """The task text from a file, or from standard input for `-`. At most a few times the size that is sent on."""
+    limit = 4 * MAX_TASK_CHARS
+    if source == "-":
+        return sys.stdin.read(limit)
+    with open(source, "rb") as f:
+        return f.read(limit).decode("utf-8", errors="replace")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Propose an agent for one piece of work. The host decides.")
-    ap.add_argument("--task", required=True, help="the piece of work in plain words, or - to read it from standard input")
+    ap.add_argument("--task", required=True, metavar="FILE",
+                    help="a file holding the piece of work in plain words, or - for standard input (never the text itself, "
+                         "which a shell would expand and show to other users in the process list)")
     ap.add_argument("--role", choices=("build", "consult"), required=True)
     a = ap.parse_args(argv)
-    task = sys.stdin.read() if a.task == "-" else a.task
     out = {"backend": "host", "role": a.role, "candidates": [], "route": None, "confidence": None, "fallback": "host"}
+    try:
+        task = read_task(a.task)
+    except (OSError, ValueError):           # a missing file, a folder, a binary file: the host decides
+        print(json.dumps({**out, **fallback("cannot read task")}))
+        return 0
     try:
         import runner                       # same folder: the roster and today's usage
         config = runner.load_config()
