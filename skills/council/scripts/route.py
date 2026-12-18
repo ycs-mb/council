@@ -123,3 +123,50 @@ def interpret(reply, allowed: list[str], threshold: float) -> dict:
     if conf < threshold:
         return fallback("below threshold", conf)
     return {"route": choice, "confidence": conf, "fallback": None}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the Authorization header to wherever it points. Treat it as a failure."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def call_jev(body: dict, *, base_url: str, key, timeout: float = TIMEOUT):
+    """POST the request. Returns (reply, None) or (None, reason). Never raises.
+
+    `reason` is one of a fixed set of short phrases, never exception text, so the key cannot leak into it.
+    """
+    key = key.strip() if isinstance(key, str) else ""
+    if not key:
+        return None, "no key"
+    if not re.fullmatch(r"[\x21-\x7e]+", key):
+        return None, "bad key"
+    try:
+        base = validate_base_url(base_url)
+    except ValueError:
+        return None, "bad base url"
+    local = _is_loopback(urllib.parse.urlsplit(base).hostname or "")
+    handlers = [_NoRedirect] + ([urllib.request.ProxyHandler({})] if local else [])
+    req = urllib.request.Request(base + ENDPOINT, data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                          "Accept": "application/json"})
+    deadline = time.monotonic() + timeout
+    try:
+        with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
+            chunks, size = [], 0
+            while chunk := resp.read(65536):
+                size += len(chunk)
+                if size > MAX_REPLY_BYTES:
+                    return None, "reply too large"
+                if time.monotonic() > deadline:
+                    return None, "timeout"
+                chunks.append(chunk)
+        return json.loads(b"".join(chunks).decode("utf-8")), None
+    except urllib.error.HTTPError as exc:
+        return None, f"http {exc.code}"
+    except (ValueError, UnicodeDecodeError) as exc:
+        return None, "bad reply" if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)) else "bad request"
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        inner = getattr(exc, "reason", exc)
+        return None, "timeout" if isinstance(inner, TimeoutError) or isinstance(exc, TimeoutError) else "network error"
