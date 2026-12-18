@@ -683,6 +683,22 @@ def retry_budget(timeout, elapsed) -> int:
     return left
 
 
+def claim_repo(repo: Path) -> Path:
+    """Make a build visible to worktrees.busy_writers (and so to ask.py's refusals) for as long as it
+    runs: a host.pid and a writing.json in a folder under runs/<day>/, where ask.py looks. Removed by release_claim."""
+    day = council_home() / "runs" / datetime.now().strftime("%Y%m%d")
+    day.mkdir(parents=True, exist_ok=True)
+    claim = Path(tempfile.mkdtemp(prefix="claudex-build-", dir=day))
+    (claim / "host.pid").write_text(str(os.getpid()), encoding="utf-8")
+    (claim / "writing.json").write_text(json.dumps({"write": str(repo)}), encoding="utf-8")
+    return claim
+
+
+def release_claim(claim: Path | None) -> None:
+    if claim:
+        shutil.rmtree(claim, ignore_errors=True)
+
+
 def run(args) -> int:
     # Before any git: a guest can rewrite the .git of a council worktree, and git obeys it.
     repo = worktrees.refuse_council_worktree(Path(args.repo).resolve(strict=True))
@@ -809,6 +825,7 @@ def run(args) -> int:
         record["room"] = slug(room)
     save(run_dir / "result.json", record)
     stderr_tail = ""
+    claim = claim_repo(repo) if args.mode == "build" else None
     try:
         save(run_dir / "schema.json", REVIEW_SCHEMA)
         instructions = (
@@ -935,6 +952,8 @@ def run(args) -> int:
         record["status"] = "completed"
     except (RunError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         record.update(status="failed", error=str(exc))
+    finally:
+        release_claim(claim)
     record["elapsed_seconds"] = round(time.time() - record["started_at"], 2)
     save(run_dir / "result.json", record)
     usage.record({"agent": record.get("agent"), "seat": record["provider"], "family": record.get("family"),

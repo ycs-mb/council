@@ -399,6 +399,24 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse((self.repo / "built.py").exists())
         self.assertFalse(self.artifacts.exists() and any(self.artifacts.iterdir()))
 
+    def test_a_runner_build_is_visible_to_busy_writers_while_it_runs_and_not_after(self):
+        seen = []
+        real = runner.execute
+
+        def spy(*args, **kwargs):
+            seen.append(runner.worktrees.busy_writers(self.repo))
+            return real(*args, **kwargs)
+        self.assertEqual(runner.worktrees.busy_writers(self.repo), [])
+        with patch.object(runner, "execute", side_effect=spy):
+            code, record, _, _ = self.invoke(
+                host="codex", mode="build", case="build",
+                extra=("--builder", "codex", "--unreviewed-spec", "--proof", "python -m unittest"))
+        self.assertEqual(code, 0, record)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen[0]), 1, "the build was not registered as writing in the project")
+        self.assertEqual(runner.worktrees.busy_writers(self.repo), [])
+        self.assertFalse((Path(seen[0][0]) / "host.pid").exists())
+
     def test_build_accepts_explicit_provider_matching_builder(self):
         code, record, _, _ = self.invoke(
             host="codex", mode="build", case="build",

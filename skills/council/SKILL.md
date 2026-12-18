@@ -113,7 +113,7 @@ Typed forms are few on purpose: `/council` alone means "recommend who to bring i
 Read `delegate_workspace` from the `config` in `runner.py seats` (set with `runner.py setup --host <host> --delegate-workspace worktree|same|ask`). Unset means `worktree`.
 
 - `worktree` (default): pass `--write worktree`. The build gets its own git worktree outside the project, so several builds can run in parallel without touching each other or the user's tree.
-- `same`: `--write <project>` counts as the user's standing OK for the project tree. Say so in one line when you start. It is refused while another council round is writing there.
+- `same`: `--write <project>` counts as the user's standing OK for the project tree. Say so in one line when you start. It is refused while a council round it can see is writing there: another `ask.py` round whose run folder is under `~/.council/runs/` from today or yesterday and still has its process alive, or a `runner.py build` in that project. It cannot see you or the host editing the folder, an agent started by hand, or a round started with a `--run-dir` outside that folder or begun before yesterday; for those, use `--write worktree`.
 - `ask`: ask the user each time which of the two they want.
 
 The user can override per request ("do it in place"). Gemini builds keep `--write auto`. Putting the result into the project, and removing old worktrees, still wait for the user's yes.
