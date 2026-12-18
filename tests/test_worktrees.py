@@ -45,6 +45,33 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(worktrees.council_home.__module__, "usage")
         self.assertEqual(worktrees.council_home(), self.home)
 
+    def test_the_review_commands_in_hand_off_md_are_hardened_and_work(self):
+        doc = (ROOT / "skills/council/levels/hand-off.md").read_text(encoding="utf-8")
+        commands = [line.strip() for line in doc.splitlines() if line.strip().startswith("git -C <project>")]
+        self.assertTrue(any(" status " in c for c in commands) and any(" diff " in c for c in commands), commands)
+        self.assertIn("--attr-source=<base> -c core.fsmonitor=false -c core.hooksPath=/dev/null "
+                      "-c core.attributesFile=/dev/null add -A", doc)
+        wt = worktrees.create(self.repo, agent="x", label="y")
+        path = Path(wt["path"])
+        (path / "a.txt").write_text("2\n")
+        (path / "new.txt").write_text("n\n")
+        admin = worktrees.listing(self.repo)[0]["admin"]
+        for command in commands:
+            with self.subTest(command=command):
+                for flag in ("core.fsmonitor=false", "core.hooksPath=/dev/null", "core.attributesFile=/dev/null",
+                             "--attr-source=<base>"):
+                    self.assertIn(flag, command)
+                if " diff " in command:
+                    self.assertIn("--no-ext-diff --no-textconv", command)
+                real = (command.replace("<project>", str(self.repo)).replace("<admin>", admin)
+                        .replace("<worktree>", str(path)).replace("<base>", wt["base"]).split())
+                done = subprocess.run(real, capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                if " status " in command:
+                    self.assertIn("new.txt", done.stdout)
+                if " diff " in command:
+                    self.assertIn("+2", done.stdout)
+
     def test_create_outside_project_on_council_branch(self):
         wt = worktrees.create(self.repo, agent="codex-fast", label="csv writer")
         path = Path(wt["path"])
