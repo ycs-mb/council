@@ -684,7 +684,8 @@ def retry_budget(timeout, elapsed) -> int:
 
 
 def run(args) -> int:
-    repo = Path(args.repo).resolve(strict=True)
+    # Before any git: a guest can rewrite the .git of a council worktree, and git obeys it.
+    repo = worktrees.refuse_council_worktree(Path(args.repo).resolve(strict=True))
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repo, capture_output=True, timeout=30)
     if top.returncode == 0 and Path(top.stdout.decode().strip()).resolve() != repo:
         # Snapshot paths are repository-root relative, so a subfolder would be misread.

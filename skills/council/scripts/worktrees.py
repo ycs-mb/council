@@ -29,8 +29,17 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:30] or "work"
 
 
-def root_of(repo: Path) -> Path:
+def refuse_council_worktree(repo) -> Path:
+    """The resolved path, or a WorktreeError when it is inside a council worktree: a guest can rewrite
+    that folder's .git, and running git there would run whatever the guest pointed it at."""
     repo = Path(repo).resolve()
+    if repo.is_relative_to(_council_worktrees()):
+        raise WorktreeError(f"{repo} is a council worktree; run this from the project, not from inside one")
+    return repo
+
+
+def root_of(repo: Path) -> Path:
+    repo = refuse_council_worktree(repo)
     top = Path(_git(repo, "rev-parse", "--show-toplevel").strip()).resolve()
     if top != repo:
         raise WorktreeError(f"{repo} is inside the repository {top}; pass the repository root")
@@ -133,9 +142,7 @@ def _council_worktrees() -> Path:
 def project_root(repo) -> Path:
     """The main worktree of the repository `repo` belongs to. A council worktree is refused: a guest
     can rewrite its .git, and running git inside it would run whatever that points to."""
-    repo = Path(repo).resolve()
-    if repo.is_relative_to(_council_worktrees()):
-        raise WorktreeError(f"{repo} is a council worktree; run this from the project, not from inside one")
+    repo = refuse_council_worktree(repo)
     first = _git(repo, "worktree", "list", "--porcelain").splitlines()[0]
     return Path(first.removeprefix("worktree ")).resolve()
 

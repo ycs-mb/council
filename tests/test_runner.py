@@ -1633,6 +1633,29 @@ class AgentSetupTests(unittest.TestCase):
         self.assertEqual(report["removed"], [])
         self.assertEqual(report["skipped"], [{"path": wt["path"], "reason": "locked"}])
 
+    def test_a_run_against_a_council_worktree_is_refused_before_any_git_runs_there(self):
+        repo, wt = self.make_repo_with_worktree()
+        plan = Path(self.temp.name) / "plan.md"
+        plan.write_text("# plan\n", encoding="utf-8")
+        real = subprocess.run
+        seen = []
+
+        def spy(argv, *a, **k):
+            seen.append(str(k.get("cwd")))
+            return real(argv, *a, **k)
+
+        for mode in ("inspect", "review", "build", "check"):
+            with self.subTest(mode=mode), patch.object(runner.subprocess, "run", side_effect=spy):
+                seen.clear()
+                code, _ = self.main(mode, "--host", "claude", "--repo", wt["path"], "--plan", str(plan),
+                                    "--base", wt["base"])
+                self.assertEqual(code, 1)
+                self.assertIn("council worktree", self.stderr)
+                self.assertEqual([c for c in seen if Path(c).resolve().is_relative_to(Path(wt["path"]).resolve())], [])
+        with patch.object(runner, "cli_prefix", side_effect=runner.RunError("no CLI in this test")):
+            self.main("inspect", "--host", "claude", "--repo", str(repo), "--plan", str(plan), "--base", wt["base"])
+        self.assertNotIn("council worktree", self.stderr)       # the project itself is not refused
+
     def test_worktrees_outside_a_repository_is_a_plain_error(self):
         plain = Path(self.temp.name) / "plain"
         plain.mkdir()

@@ -1295,6 +1295,19 @@ class AskTests(unittest.TestCase):
         status = subprocess.run(["git", "status", "--porcelain"], cwd=self.project, capture_output=True, text=True)
         self.assertEqual(status.stdout, "")        # the project tree itself is untouched
 
+    def test_a_council_worktree_is_never_the_cwd_of_a_worktree_round(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        wt = Path(first["worktree"]["path"])
+        before = self.worktree_count()
+        with patch.object(subprocess, "run", wraps=subprocess.run) as spy:
+            code, result = self.invoke("codex", cwd=wt, extra=["--write", "worktree"])
+        self.assert_refused(code, result, "council worktree")
+        self.assertEqual(self.worktree_count(), before)
+        for call in spy.call_args_list:
+            self.assertFalse(Path(str(call.kwargs.get("cwd") or ".")).resolve().is_relative_to(wt.resolve()),
+                             call)
+
     def test_with_uncommitted_copies_the_projects_unsaved_files(self):
         self.make_repo()
         (self.project / "a.txt").write_text("2\n")
