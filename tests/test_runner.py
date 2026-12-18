@@ -97,7 +97,7 @@ elif '--no-ask-user' in sys.argv:  # Copilot: JSONL events, the session id we pa
         print(json.dumps({'type':'result','sessionId':sid,'exitCode':1,'usage':{'premiumRequests':0}}))
         sys.exit(1)
     if case != 'incomplete':
-        print(json.dumps({'type':'assistant.message','data':{'content':reply_text(),'model':os.environ.get('FAKE_COPILOT_MODEL','copilot-test'),
+        print(json.dumps({'type':'assistant.message','data':{'content':reply_text(),'model':os.environ.get('FAKE_COPILOT_MODEL', sys.argv[sys.argv.index('--model') + 1] if '--model' in sys.argv else 'copilot-test'),
                                                              'phase':'final_answer'}}))
     print(json.dumps({'type':'result','sessionId':sid,'exitCode':0,'usage':{'premiumRequests':1}}))
 elif '--disable-slash-commands' in sys.argv:  # Antigravity (agy): stream-json events, prompt in a file
@@ -803,8 +803,19 @@ class RunnerTests(unittest.TestCase):
             code, record, _, _ = self.invoke_new("cp-kimi")
         self.assertEqual((code, record["status"]), (1, "failed"))
         self.assertIn("family", record["error"])
-        # a model id whose vendor cannot be read is accepted: nothing contradicts the claim
-        code, record, _, _ = self.invoke_new("cp-kimi")
+
+    def test_a_result_from_a_model_with_an_unreadable_vendor_is_accepted_only_if_it_is_the_one_asked_for(self):
+        self.new_seat_agents()
+        config = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        config["agents"]["cp-odd"] = {"seat": "copilot", "family": "kimi", "model": "opaque-x", "roles": ["consult"]}
+        (self.home / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        # Copilot answered with some other model whose vendor cannot be read: nothing says it is the claimed family
+        with patch.dict(os.environ, {"FAKE_COPILOT_MODEL": "copilot-test"}):
+            code, record, _, _ = self.invoke_new("cp-odd")
+        self.assertEqual((code, record["status"]), (1, "failed"))
+        self.assertIn("cannot be tied to the kimi family", record["error"])
+        # the same opaque id the agent was asked to run is what it was checked against
+        code, record, _, _ = self.invoke_new("cp-odd")
         self.assertEqual((code, record["status"]), (0, "completed"))
 
     def test_the_retry_runs_inside_the_same_timeout_budget(self):

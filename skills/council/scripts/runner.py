@@ -919,6 +919,11 @@ def run(args) -> int:
             if seen != "unknown" and seen != profile["family"]:
                 raise RunError(f"{provider} answered with {observed} ({seen} family), not the {profile['family']} "
                                "family this role was checked against; refusing the result.")
+            if seen == "unknown" and observed.strip().lower() != str(args.model or "").strip().lower():
+                # An id whose vendor cannot be read proves nothing, unless it is the model this role was asked for.
+                raise RunError(f"{provider} answered with {observed}, a model that cannot be tied to the "
+                               f"{profile['family']} family this role was checked against, and not the "
+                               f"{args.model} it was asked for; refusing the result.")
         if digest(plan.read_bytes()) != record["plan_sha256"]:
             raise RunError("Plan changed during the run; result cannot approve the current plan.")
         if before and snapshot(repo, args.base)["sha256"] != before["sha256"]:
