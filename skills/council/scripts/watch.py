@@ -135,6 +135,15 @@ def clean_command(command):
     return text.replace('\\"', '"').strip()[:240]
 
 
+# Tool names the two newer seats report, mapped to the viewer's kinds.
+OPENCODE_KINDS = {"read": "read", "glob": "read", "grep": "read", "write": "write", "edit": "write",
+                  "patch": "write", "shell": "cmd", "bash": "cmd", "webfetch": "web", "websearch": "web",
+                  "subagent": "agent", "task": "agent"}
+COPILOT_KINDS = {"view": "read", "glob": "read", "grep": "read", "bash": "cmd", "apply_patch": "write",
+                 "create": "write", "edit": "write", "str_replace_editor": "write", "web_fetch": "web",
+                 "web_search": "web", "task": "agent"}
+
+
 def parse_events(path, seat):
     """Turn a guest CLI's event stream into plain activity lines the page can draw."""
     steps, order = {}, []
@@ -192,6 +201,36 @@ def parse_events(path, seat):
                 elif kind in ("web_search", "mcp_tool_call"):
                     put(key, kind="web" if kind == "web_search" else "tool",
                         text=str(item.get("query") or item.get("tool") or kind)[:240], state="ok" if done else "run")
+            elif seat == "opencode":
+                part = event.get("part") or {}
+                key = ("o", part.get("id") or part.get("partID"))
+                if event.get("type") == "text" and part.get("text"):
+                    put(key, kind="say", text=part["text"][:1200], state="ok")
+                elif event.get("type") == "tool_use":
+                    tool, state = part.get("tool") or "tool", part.get("state") or {}
+                    args = state.get("input") if isinstance(state.get("input"), dict) else {}
+                    kind = OPENCODE_KINDS.get(tool, "tool")
+                    target = args.get("path") or args.get("filePath") or args.get("pattern") or \
+                        args.get("command") or args.get("url") or args.get("query") or ""
+                    put(key, kind=kind, tool=tool, state={"completed": "ok", "error": "no"}.get(state.get("status"), "run"),
+                        text=(short(target) if kind in ("read", "write") and "/" in str(target) else str(target)[:240]) or tool)
+            elif seat == "copilot":
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                model = data.get("model") or model if event.get("type") == "assistant.message" else model
+                if event.get("type") == "tool.execution_start":
+                    tool, args = data.get("toolName") or "tool", data.get("arguments")
+                    kind = COPILOT_KINDS.get(tool, "tool")
+                    if isinstance(args, dict):
+                        target = args.get("path") or args.get("command") or args.get("pattern") or \
+                            args.get("url") or args.get("query") or ""
+                    else:       # apply_patch carries the patch text itself
+                        target = ", ".join(re.findall(r"\*\*\* (?:Add|Update|Delete) File: (.+)", str(args))) or ""
+                    put(("p", data.get("toolCallId")), kind=kind, tool=tool, state="run",
+                        text=(short(target) if kind in ("read", "write") and "/" in str(target) else str(target)[:240]) or tool)
+                elif event.get("type") == "tool.execution_complete":
+                    put(("p", data.get("toolCallId")), state="ok" if data.get("success") else "no")
+                elif event.get("type") == "assistant.message" and str(data.get("content") or "").strip():
+                    put(("p", data.get("messageId")), kind="say", text=str(data["content"])[:1200], state="ok")
     lines = [steps[k] for k in order][-MAX_STEPS:]
     return lines, model
 
@@ -316,7 +355,7 @@ def reviewer_for(state, target):
     used = {state["host"], *state["seats"]}
     # An outside check never changes the original lineup.
     order = sorted(plan_runner.GUEST_PREFERENCE,
-                   key=lambda p: (p in used, NAMES[p] == target["speaker"]))
+                   key=lambda p: (p in used, NAMES.get(p, p.capitalize()) == target["speaker"]))
     for seat in order:
         if seat not in allowed:
             continue
@@ -378,7 +417,7 @@ def challenge_jobs(folder):
 
 def challenge_items(job):
     request = read_json(job / "request.json")
-    if not isinstance(request, dict) or request.get("seat") not in NAMES:
+    if not isinstance(request, dict) or not isinstance(request.get("seat"), str):
         return []
     result = read_json(job / "result.json") or {}
     at = mtime(job / "request.json")
