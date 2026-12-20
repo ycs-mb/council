@@ -162,7 +162,7 @@ Run the agreed proof checks yourself, read all changed files, and have the resul
 python SCRIPTS/runner.py inspect --host <host> --builder <builder> --inspector <inspector> --repo <project> --plan <plan> --base <pre-build commit>
 ```
 
-Pass the inspector from the line-up you announced, on the first inspection and on every reinspection, so the seat that runs is the seat you named. If authorship changed since then (for example you took over the build), resolve the roles again first; the inspector must not have written any of the code.
+If the builder was a guest in a hand-off worktree, pass `--builder <that agent>` as well: the host did not write the code, and the runner also refuses an inspector of the family recorded in the worktree. Pass the inspector from the line-up you announced, on the first inspection and on every reinspection, so the seat that runs is the seat you named. If authorship changed since then (for example you took over the build), resolve the roles again first; the inspector must not have written any of the code.
 
 Reinspection after accepted fixes also uses a fresh session. The inspection is advice you arbitrate, as in the plan review: fix each finding and rerun the affected proof checks, or reject it with a reason. Log findings and dispositions.
 

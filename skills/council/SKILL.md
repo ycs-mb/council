@@ -63,7 +63,17 @@ python SCRIPTS/runner.py setup --host <host> --remove-agent <name>
 
 **OpenCode agents are how you reach DeepSeek, Kimi, GLM, Qwen and MiniMax.** The `opencode` seat runs any model OpenCode knows (`opencode models`), and each vendor counts as its own family, read from the model id (`openrouter/z-ai/glm-5.4` is `glm`; `openrouter/openai/gpt-6` is `codex`, so a Codex host gets a second look, not an outside view). A bare `opencode` or `copilot` seat has no model and so no known family: `runner.py` will not use it for a review or inspection, and `ask.py` reports its family as `unknown`. Copilot is consult-only and credit-capped (`--max-ai-credits` is at least 30; a lower roster value is raised to it).
 
-Starter roster for these seats (each line adds one agent; the model ids are pinned so a run record says exactly which model answered, and `opencode models` shows what is available to you):
+Starter roster for the seats you already have (Claude, Codex, Antigravity). Each line adds one agent; leave out what you do not use. The two without a `--model` use the CLI's own default: add `--model <id>` for a small Codex model (`codex-fast`) or a Gemini Pro one from `agy models` (`agy-pro`), so the record names it.
+
+```
+python SCRIPTS/runner.py setup --host <host> --add-agent opus --seat claude --model opus --effort high --roles consult,build --cost premium --good-for architecture,hard-bugs,security
+python SCRIPTS/runner.py setup --host <host> --add-agent sonnet --seat claude --model sonnet --roles build --cost premium --good-for features,refactors,tests
+python SCRIPTS/runner.py setup --host <host> --add-agent haiku --seat claude --model haiku --roles build --cost low --good-for small-edits,docs,tests
+python SCRIPTS/runner.py setup --host <host> --add-agent codex-fast --seat codex --roles consult,build --cost free --good-for tests,small-features,scripts
+python SCRIPTS/runner.py setup --host <host> --add-agent agy-pro --seat gemini --roles consult --cost free --good-for large-reading,second-opinion
+```
+
+Starter roster for OpenCode and Copilot (each line adds one agent; the model ids are pinned so a run record says exactly which model answered, and `opencode models` shows what is available to you):
 
 ```
 python SCRIPTS/runner.py setup --host <host> --add-agent oc-deepseek --seat opencode --model openrouter/deepseek/deepseek-v4-pro --roles consult --cost low
@@ -73,12 +83,20 @@ python SCRIPTS/runner.py setup --host <host> --add-agent oc-qwen --seat opencode
 python SCRIPTS/runner.py setup --host <host> --add-agent oc-minimax --seat opencode --model openrouter/minimax/minimax-m4 --roles consult --cost low
 python SCRIPTS/runner.py setup --host <host> --add-agent oc-free --seat opencode --model openrouter/z-ai/glm-5.3:free --roles consult --cost free
 python SCRIPTS/runner.py setup --host <host> --add-agent oc-coder --seat opencode --model openrouter/moonshotai/kimi-k2.7-code --roles build --cost low
-python SCRIPTS/runner.py setup --host <host> --add-agent copilot-std --seat copilot --family gemini --roles consult --cost scarce --max-credits 30
+python SCRIPTS/runner.py setup --host <host> --add-agent copilot-std --seat copilot --roles consult --cost scarce --max-credits 30
 ```
 
-`oc-coder` is provisional: pick the builder on your own code with `python SCRIPTS/bakeoff.py` (see [seats/opencode.md](seats/opencode.md) and the script's header). `copilot-std` needs a `--family` to consult, because Copilot's default model is chosen by Copilot and its family cannot be read from a name; say what it really was after the first round, which reports the model. To review or inspect through `runner.py`, give it a model (`--model`), so the family that is checked is the one that answers.
+`oc-coder` is provisional: pick the builder on your own code with `python SCRIPTS/bakeoff.py` (see the script's header). It runs code the candidate agents write, so use a small throwaway project that holds nothing secret, and a task whose test fails before the work is done. Copilot is consult-only. `copilot-std` has no model, so it is for Ask rounds only, and its family shows as unknown: Copilot's `auto` may route to any vendor, so Council does not guess one. To review or inspect with Copilot, give the agent a pinned model (`--model <id from copilot --help>`) or pass `--model` on the call; the model that answers is then reported and checked against the family.
 
 Same family is judged by model family, not seat name. Opus reviewing for a Sonnet host is a second look, not an outside view. `runner.py` refuses a same-family reviewer or inspector unless the user saved a same-family guest. `ask.py` does not refuse; it reports `same_family: true` in its result, and you must say so to the user. A `consult`-only agent cannot be given `--write` or build, and a run keeps the roles it started with: naming another agent or seat on a continued run is refused. Only a seat that runs many families (`opencode`, `copilot`) may set `--family` on an agent; Claude, Codex and Gemini agents always keep their seat's family. On those two seats a run's family follows the model actually asked for, so `--model openrouter/openai/gpt-6` on a GLM agent makes it a `codex`-family guest, and a follow-up cannot switch a run to another family.
+
+## Routing a build
+
+When work has several pieces, or the user says `/council agents`, `/council route <task>` or `/council build <task>`, read [references/routing.md](references/routing.md) first. It says how you pick an agent for each piece, how reviews are paired, and when you must ask.
+
+- `/council agents`: run `python SCRIPTS/runner.py agents` and show a table of each agent with its seat, model, family, roles, cost, `good_for`, today's calls and whether it is available. List `skipped` entries with their errors.
+- `/council route <task>`: a dry run. Split the task, write one routing line per piece, and stop. No agent is called.
+- `/council build <task>`: consult, then route, then get one yes on the routing plan, then build the pieces (in parallel where they touch different files, each in its own `--write worktree`; two writers never share a file), then cross-review each by another family, then ask before each merge.
 
 ## The four levels
 
@@ -99,6 +117,16 @@ Typed forms are few on purpose: `/council` alone means "recommend who to bring i
 2. **Nobody named.** Pass `--host <host>` with no seat to use the user's choice or the automatic guest from the connection check.
 3. **One guest by default.** In an Ask, a Back and forth or a Hand-off, call a second guest only when the user asks ("ask both"). For a decision that is expensive to undo you may suggest two in one line; do not start the second yourself, because it doubles the wait and the cost. The Loop is different: asking for the Loop is asking for its line-up, which you state before the review starts.
 4. Two guests never hand work to each other. Each answers you, and you compare. Disagreements are not settled by counting votes: facts are checked against the files, and taste or scope goes to the user.
+
+## Where delegated builds happen
+
+Read `delegate_workspace` from the `config` in `runner.py seats` (set with `runner.py setup --host <host> --delegate-workspace worktree|same|ask`). Unset means `worktree`.
+
+- `worktree` (default): pass `--write worktree`. The build gets its own git worktree outside the project, so several builds can run in parallel without touching each other or the user's tree.
+- `same`: `--write <project>` counts as the user's standing OK for the project tree. Say so in one line when you start. It is refused while a council round it can see is writing there: another `ask.py` round whose run folder is under `~/.council/runs/` from today or yesterday and still has its process alive, or a `runner.py build` in that project. It cannot see you or the host editing the folder, an agent started by hand, or a round started with a `--run-dir` outside that folder or begun before yesterday; for those, use `--write worktree`.
+- `ask`: ask the user each time which of the two they want.
+
+The user can override per request ("do it in place"). Gemini builds keep `--write auto`. Putting the result into the project, and removing old worktrees, still wait for the user's yes.
 
 ## Ask: the one-off, step by step
 
@@ -127,8 +155,8 @@ Typed forms are few on purpose: `/council` alone means "recommend who to bring i
 
    The script saves everything in one run folder and prints one line of JSON. What the guest gets depends on the kind of round:
 
-   - **A read round (no `--write`) cannot change anything.** The guest can read the project and research on the web, and cannot write. It runs without the user's connectors and MCP servers, so it has nothing it could send, post or change. The user's hooks are off for `codex` and `claude`; `gemini` has no switch for plugin hooks, and neither does `opencode` (its skills and plugins are denied, but a plugin's own startup hook was not checked), so use another seat when a run must be hook-free. `opencode` and `copilot` read rounds cannot use the web; `copilot` also needs the brief to carry whatever a command would have produced.
-   - **A write round (`--write`) can write only in that folder**, in one of three setups, reported as `guest_setup`:
+   - **A read round (no `--write`) cannot change anything.** The guest can read the project and research on the web, and cannot write. It runs without the user's connectors and MCP servers, so it has nothing it could send, post or change. The user's hooks are off for `codex` and `claude`; `gemini` has no switch for plugin hooks, and neither does `opencode` (its skills and plugins are denied, but a plugin's own startup hook was not checked), so use another seat when a run must be hook-free. `opencode` and `copilot` read rounds cannot use the web or run commands and cannot read `.env` files; their reviews need a model on the agent (or `--model`) so the family that answers is the one that was checked, and a result from a model of another family than claimed is refused. `copilot` also needs the brief to carry whatever a command would have produced.
+   - **A write round (`--write`) can write only in that folder** (a folder you name, `auto` for a new one outside every project, or `worktree`, see "Where delegated builds happen"), in one of three setups, reported as `guest_setup`:
      - `standard`, the default: what a build needs, with none of the user's connectors. For `codex` that is its sandboxed shell with network and temp folders; `claude` and `gemini` get their file tools; `opencode` gets its file tools held to the write folder by path rules (verified), and no shell.
      - `own` uses the user's own setup for that tool, including connectors. This requires a saved opt-in or explicit authorization to use `--own` for that round.
      - `locked` (`--locked`): file tools only. (`codex` keeps its sandboxed shell, with no network and no temp folders.) A conversation that had a locked or standard write round stays that way on later rounds; only `--own` widens it.
@@ -208,8 +236,9 @@ Guests still do not see each other's answers unless you put them in a brief, and
 ## Files in this skill
 
 - `scripts/ask.py` and `scripts/runner.py`: the two runners. Standard library only, Python 3.10+.
+- `scripts/usage.py` keeps the call log (`~/.council/usage.jsonl`) that `runner.py agents` summarises as `today`.
 - `scripts/watch.py`, `scripts/challenge.py` and `scripts/watch/` provide the local viewer. Only a confirmed challenge invokes a reviewer through `ask.py`.
 - `seats/`: one card per seat, with what it can and cannot do, what a brief to it needs, and what was verified live.
 - `levels/`: back and forth, hand-off, loop. Read one only when you go past an Ask.
-- `references/`: the plan-bound runner's commands, limits and compatibility notes.
+- `references/`: the routing rules, and the plan-bound runner's commands, limits and compatibility notes.
 - `formats/`: the glossary and decision-record formats the Loop uses.

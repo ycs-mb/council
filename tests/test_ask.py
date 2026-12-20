@@ -3,13 +3,14 @@ import contextlib
 import importlib.util
 import io
 import json
-import shutil
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +70,7 @@ invocation.write_text(json.dumps({
     'env_config': os.environ.get('OPENCODE_CONFIG'),
     'env_project_config_off': os.environ.get('OPENCODE_DISABLE_PROJECT_CONFIG'),
     'env_no_spawn': os.environ.get('COPILOT_ALLOW_PROCESS_SPAWN'),
+                'env_copilot': {k: v for k, v in os.environ.items() if k.startswith('COPILOT_')},
 }), encoding='utf-8')
 case = os.environ['FAKE_CASE']
 if case == 'timeout':
@@ -77,6 +79,11 @@ if case == 'timeout':
     sys.exit(0)
 if case == 'empty':
     sys.exit(0)
+if case == 'echo_quota':      # a CLI that echoes the prompt on stderr, then fails with a quota error
+    sys.stderr.write('prompt: ' + json.loads(invocation.read_text(encoding='utf-8'))['brief'].strip() + '\n')
+    sys.stderr.write(('padding ' * 25) + '\n' + ('padding ' * 25) + '\n')
+    sys.stderr.write('HTTP 429 too many requests\n')
+    sys.exit(7)
 
 session = os.environ['FAKE_SESSION']
 if case == 'wrong_session':
@@ -148,8 +155,8 @@ elif argv[:3] == ['-p', '--output-format', 'json'] and case == 'not_a_result':
 elif argv[:3] == ['-p', '--output-format', 'json'] and case == 'no_subtype':
     emit({'type': 'result', 'is_error': False, 'session_id': session, 'result': answer})
 elif argv[:3] == ['-p', '--output-format', 'json']:
-    emit({'type': 'result', 'subtype': 'success', 'is_error': case == 'turn_failed',
-          'session_id': session, 'result': answer,
+    emit({'type': 'result', 'subtype': 'success', 'is_error': case in ('turn_failed', 'error_quota'),
+          'session_id': session, 'result': 'HTTP 429 too many requests' if case == 'error_quota' else answer,
           'modelUsage': {'claude-reported': {'inputTokens': 10}}})
 else:
     sys.exit('Unrecognized fake CLI arguments')
@@ -261,6 +268,49 @@ class AskTests(unittest.TestCase):
         self.assertEqual((result["seat"], result["agent"], result["family"]), ("codex", "codex-deep", "codex"))
         self.assertEqual(self.meta(result)["agent"], "codex-deep")
 
+    def usage_lines(self):
+        log = self.home / "usage.jsonl"
+        return [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+    def test_every_round_is_logged_without_the_brief(self):
+        self.configure(agents={"codex-deep": {"seat": "codex", "model": "gpt-6-astra"}})
+        code, result = self.invoke("codex-deep")
+        self.assert_answer(code, result)
+        (line,) = self.usage_lines()
+        self.assertEqual((line["seat"], line["agent"], line["family"], line["mode"], line["ok"]),
+                         ("codex", "codex-deep", "codex", "read", True))
+        self.assertEqual(line["run_dir"], result["run_dir"])
+        self.assertNotIn(ANSWER, json.dumps(line))
+        self.assertNotIn(BRIEF.strip(), json.dumps(line))
+
+    def test_stderr_that_echoes_the_prompt_never_reaches_the_log(self):
+        secret = "PRIVATE-TASK-TEXT-8841"
+        brief = self.root / "secret brief.md"
+        brief.write_text(f"# Work order\n{secret}\n", encoding="utf-8")
+        code, result = self.invoke("codex", case="echo_quota", brief=brief)
+        self.assert_failure(code, result)
+        self.assertIn(secret, result["error"])            # the run's own record keeps it
+        (line,) = self.usage_lines()
+        self.assertNotIn(secret, json.dumps(line))
+        self.assertNotIn("stderr", line["error"])
+        self.assertTrue(line["quota_hit"])                # found in stderr, past the 300th character
+
+    def test_a_claude_error_result_is_read_for_quota_but_its_text_is_not_logged(self):
+        for case, hit in (("turn_failed", False), ("error_quota", True)):
+            with self.subTest(case=case):
+                code, result = self.invoke("claude", case=case)
+                self.assert_failure(code, result)
+                self.assertIn("claude ended with an error:", result["error"])
+                line = self.usage_lines()[-1]
+                self.assertEqual(line["error"], "claude ended with an error")
+                self.assertIs(line["quota_hit"], hit)
+
+    def test_a_failed_round_is_logged_with_its_quota_hit(self):
+        code, result = self.invoke("codex", case="turn_failed")
+        self.assert_failure(code, result)
+        (line,) = self.usage_lines()
+        self.assertEqual((line["seat"], line["ok"], line["quota_hit"]), ("codex", False, True))
+
     def test_same_family_is_by_family(self):
         self.configure(agents={"opus": {"seat": "claude", "model": "opus"}})
         code, result = self.invoke("opus", extra=["--host", "claude"])
@@ -323,14 +373,21 @@ class AskTests(unittest.TestCase):
         self.assertGreater(order.index(("edit", fwd_path(self.project) + "/**", "deny")), allow)
         self.assertIn(("shell", "*", "deny"), order)
 
-    def test_opencode_write_round_refuses_a_folder_with_a_symlink_leading_out(self):
-        write = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, write, True)
-        (write / "out").symlink_to(self.project)
+    def test_a_write_folder_holding_a_link_that_leaves_it_is_refused_for_every_seat(self):
+        write = self.root / "w-links"
+        outside = self.root / "outside-target"
+        write.mkdir()
+        outside.mkdir()
+        os.symlink(outside, write / "escape")
+        for seat in ("opencode", "codex"):
+            with self.subTest(seat=seat):
+                code, result = self.invoke(seat, extra=["--write", str(write)])
+                self.assert_refused(code, result, "symlink")
+                self.assertIn("escape", result["error"])
+        (write / "escape").unlink()
+        os.symlink(write / "inner.txt", write / "inner-link")        # stays inside: fine
         code, result = self.invoke("opencode", extra=["--write", str(write)])
-        self.assertEqual((code, result["ok"]), (2, False))       # refused before the guest started
-        self.assertIn("symlinks that lead outside", result["error"])
-        self.assertFalse(self.invocation.exists())
+        self.assert_answer(code, result)
 
     def test_opencode_follow_up_continues_the_same_session(self):
         code, first = self.invoke("opencode")
@@ -366,10 +423,11 @@ class AskTests(unittest.TestCase):
         self.configure(agents={"oc-gpt": {"seat": "opencode", "model": "openrouter/openai/gpt-6"},
                                "oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"},
                                "oc-lie": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4",
-                                          "family": "kimi"}})
-        # oc-lie: a model with a known vendor decides the family, so the roster's "kimi" is ignored.
+                                          "family": "kimi"},
+                               "oc-odd": {"seat": "opencode", "model": "somevendor/x", "family": "kimi"}})
         for agent, host, family, same in (("oc-gpt", "codex", "codex", True), ("oc-gpt", "claude", "codex", False),
-                                          ("oc-glm", "codex", "glm", False), ("oc-lie", "codex", "glm", False)):
+                                          ("oc-glm", "codex", "glm", False), ("oc-lie", "codex", "glm", False),      # a known vendor beats the roster's word
+                                          ("oc-odd", "codex", "kimi", False)):   # an unmapped one takes it
             with self.subTest(agent=agent, host=host):
                 code, result = self.invoke(agent, extra=["--host", host])
                 self.assert_answer(code, result)
@@ -398,8 +456,12 @@ class AskTests(unittest.TestCase):
         rec = self.invocation_record()
         argv = rec["argv"]
         self.assertEqual(rec["env_no_spawn"], "0")
-        self.assertEqual(sorted(option_values(argv, "--deny-tool")), ["memory", "read(.env)", "read(.env.*)", "shell", "url", "write"])
-        self.assertEqual(option_values(argv, "--available-tools"), ["view", "glob", "rg"])
+        self.assertEqual(sorted(option_values(argv, "--deny-tool")),
+                         sorted(["memory", "shell", "write", "url", "read(.env)", "read(.env.*)", "read(*.env)"]))
+        self.assertIn("--disallow-temp-dir", argv)
+        self.assertEqual(rec["env_copilot"]["COPILOT_ALLOW_ALL"], "false")
+        self.assertEqual(rec["env_copilot"]["COPILOT_PLUGIN_DIR_ONLY"], "true")
+        self.assertEqual(rec["env_copilot"]["COPILOT_AUTO_UPDATE"], "false")
         for bad in ("--allow-all", "--allow-all-tools", "--yolo", "--allow-all-paths", "--allow-tool"):
             self.assertNotIn(bad, argv)
         self.assertEqual(option_values(argv, "--max-ai-credits"), ["30"])
@@ -1209,6 +1271,261 @@ class AskTests(unittest.TestCase):
         with patch.dict(sys.modules, {"tomllib": None}):
             settings = ask.codex_user_config()
         self.assertEqual(settings.get("model"), "local-model")
+
+    def make_repo(self):
+        isolate = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        isolate.start()
+        self.addCleanup(isolate.stop)
+        for args in (("init", "-q", "-b", "main"), ("add", "-A"),
+                     ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "base")):
+            if args[0] == "add":
+                (self.project / "a.txt").write_text("1\n")
+            subprocess.run(["git", *args], cwd=self.project, check=True, capture_output=True)
+
+    def test_write_worktree_creates_and_uses_a_council_worktree(self):
+        self.make_repo()
+        code, result = self.invoke("codex", extra=["--write", "worktree", "--label", "csv"])
+        self.assert_answer(code, result)
+        wt = result["worktree"]
+        self.assertTrue(Path(wt["path"]).is_relative_to(self.home / "worktrees"))
+        self.assertTrue(wt["branch"].startswith("council/codex/csv-"))
+        self.assertEqual(result["write_dir"], Path(wt["path"]).as_posix())
+        self.assertEqual(Path(self.invocation_record()["cwd"]).resolve(), Path(wt["path"]).resolve())
+        self.assertEqual(self.meta(result)["write_dirs"], [Path(wt["path"]).as_posix()])
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(status.stdout, "")        # the project tree itself is untouched
+
+    def test_a_council_worktree_is_never_the_cwd_of_a_worktree_round(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        wt = Path(first["worktree"]["path"])
+        before = self.worktree_count()
+        with patch.object(subprocess, "run", wraps=subprocess.run) as spy:
+            code, result = self.invoke("codex", cwd=wt, extra=["--write", "worktree"])
+        self.assert_refused(code, result, "council worktree")
+        self.assertEqual(self.worktree_count(), before)
+        for call in spy.call_args_list:
+            self.assertFalse(Path(str(call.kwargs.get("cwd") or ".")).resolve().is_relative_to(wt.resolve()),
+                             call)
+
+    def test_the_worktree_marker_and_record_name_the_builder_and_its_family(self):
+        self.make_repo()
+        self.configure(agents={"oc-coder": {"seat": "opencode", "model": "openrouter/qwen/qwen4-max",
+                                            "roles": ["consult", "build"]}})
+        code, result = self.invoke("oc-coder", extra=["--write", "worktree"])
+        self.assert_answer(code, result)
+        self.assertEqual((result["worktree"]["agent"], result["worktree"]["family"]), ("oc-coder", "qwen"))
+        self.assertEqual(self.meta(result)["worktree"]["family"], "qwen")
+        (marker,) = (self.project / ".git" / "worktrees").glob("*/council-worktree")
+        recorded = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual((recorded["agent"], recorded["family"], recorded["base"]),
+                         ("oc-coder", "qwen", result["worktree"]["base"]))
+
+    def test_same_family_is_null_when_the_guests_family_is_unknown(self):
+        code, result = self.invoke("opencode", extra=["--host", "claude"])
+        self.assert_answer(code, result)
+        self.assertEqual(result["family"], "unknown")
+        self.assertIsNone(result["same_family"])
+        self.assertIn("family is unknown", result["warning"])
+
+    def test_with_uncommitted_copies_the_projects_unsaved_files(self):
+        self.make_repo()
+        (self.project / "a.txt").write_text("2\n")
+        code, result = self.invoke("codex", extra=["--write", "worktree", "--with-uncommitted"])
+        self.assert_answer(code, result)
+        self.assertEqual((Path(result["worktree"]["path"]) / "a.txt").read_text(), "2\n")
+
+    def test_with_uncommitted_needs_a_worktree(self):
+        code, result = self.invoke("codex", extra=["--write", "auto", "--with-uncommitted"])
+        self.assert_refused(code, result, "--with-uncommitted")
+
+    def test_follow_up_reuses_the_same_worktree(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", "worktree"])
+        self.assert_answer(code, second)
+        self.assertEqual(first["worktree"]["path"], second["worktree"]["path"])
+
+    def test_follow_up_refuses_a_worktree_that_was_removed(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        subprocess.run(["git", "worktree", "remove", first["worktree"]["path"]], cwd=self.project,
+                       check=True, capture_output=True)
+        code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", "worktree"])
+        self.assert_refused(code, second, "was removed")
+
+    def test_worktree_outside_a_repository_root_is_refused(self):
+        code, result = self.invoke("codex", extra=["--write", "worktree"])
+        self.assert_refused(code, result, "cannot make a worktree")
+
+    def test_gemini_worktree_is_refused_until_verified(self):
+        self.make_repo()
+        code, result = self.invoke("gemini", extra=["--write", "worktree"])
+        self.assert_refused(code, result, "use --write auto")
+        self.assertFalse((self.home / "worktrees").exists())
+
+    def test_writing_into_a_tree_another_round_is_writing_is_refused(self):
+        self.make_repo()
+        with patch.object(ask.worktrees, "busy_writers", return_value=["/some/run"]):
+            code, result = self.invoke("codex", extra=["--write", str(self.project)])
+        self.assert_refused(code, result, "another council round is writing")
+
+    def test_a_follow_up_is_not_its_own_rival(self):
+        _, first = self.invoke("codex", extra=["--write", str(self.project)])
+        with patch.object(ask.worktrees, "busy_writers", return_value=[]) as busy:
+            code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", str(self.project)])
+        self.assert_answer(code, second)
+        self.assertEqual(Path(busy.call_args.kwargs["exclude"]).resolve(), Path(first["run_dir"]).resolve())
+
+    def test_a_follow_up_in_a_worktree_whose_git_file_was_rewritten_is_refused(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=["--write", "worktree"])
+        wt = Path(first["worktree"]["path"])
+        evil = wt / "evil"
+        shutil.copytree(self.project / ".git", evil, ignore=shutil.ignore_patterns("worktrees"))
+        (wt / ".git").write_text(f"gitdir: {evil}\n", encoding="utf-8")
+        for flag in ("worktree", str(wt)):
+            with self.subTest(write=flag):
+                code, second = self.invoke(extra=["--run-dir", first["run_dir"], "--write", flag])
+                self.assert_refused(code, second, "tampered")
+
+    def test_two_rounds_choosing_the_same_folder_at_once_see_each_other(self):
+        # The other round has chosen the folder and written its claim, but has no run record yet.
+        day = datetime.now().strftime("%Y%m%d")
+        rival = self.home / "runs" / day / "rival"
+        rival.mkdir(parents=True)
+        (rival / "host.pid").write_text(str(os.getpid()), encoding="utf-8")
+        (rival / "writing.json").write_text(json.dumps({"write": str(self.project)}), encoding="utf-8")
+        code, result = self.invoke("codex", extra=["--write", str(self.project)])
+        self.assert_refused(code, result, "another council round is writing")
+
+    def test_a_round_leaves_no_claim_behind(self):
+        code, result = self.invoke("codex", extra=["--write", str(self.project)])
+        self.assert_answer(code, result)
+        self.assertFalse((Path(result["run_dir"]) / "writing.json").exists())
+        code, again = self.invoke("codex", extra=["--run-dir", str(self.home / "runs" / "x"),
+                                                  "--write", str(self.home / "runs")])
+        self.assertEqual(code, 2)                      # refused (overlap): the claim is cleaned up too
+        self.assertFalse((self.home / "runs" / "x" / "writing.json").exists())
+
+    def test_opencode_builds_in_a_worktree_held_by_relative_rules_and_logs_usage(self):
+        self.make_repo()
+        code, result = self.invoke("opencode", extra=["--write", "worktree", "--model", "openrouter/qwen/qwen4-max"])
+        self.assert_answer(code, result)
+        wt = Path(result["worktree"]["path"])
+        rec = self.invocation_record()
+        self.assertEqual(rec["argv"][rec["argv"].index("--agent") + 1], "council-build")
+        self.assertEqual(Path(rec["cwd"]).resolve(), wt.resolve())
+        rules = [(r["action"], r["resource"], r["effect"])
+                 for r in self.opencode_config(rec)["agents"]["council-build"]["permissions"]]
+        allow = rules.index(("edit", "**", "allow"))
+        for deny in (".git", ".git/**", fwd_path(self.project) + "/**"):
+            self.assertGreater(rules.index(("edit", deny, "deny")), allow)    # last match wins
+        self.assertTrue((wt / ".git").is_file())
+        self.assertIsNone(ask.worktrees.tampered(result["worktree"]))
+        (line,) = self.usage_lines()
+        self.assertEqual((line["seat"], line["family"], line["mode"], line["ok"]), ("opencode", "qwen", "write", True))
+
+    def test_a_worktree_whose_committed_link_leaves_it_is_refused_and_removed(self):
+        self.make_repo()
+        outside = self.root / "outside-target"
+        outside.mkdir()
+        os.symlink(outside, self.project / "escape")
+        self.commit_all("link")
+        code, result = self.invoke("opencode", extra=["--write", "worktree"])
+        self.assert_refused(code, result, "symlink")
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertEqual(list((self.home / "worktrees").glob("*")), [])
+        self.assertEqual(self.usage_lines(), [])
+
+    def test_a_refused_worktree_round_leaves_no_worktree_behind(self):
+        self.make_repo()
+        code, result = self.invoke("codex", extra=["--write", "worktree", "--run-dir", str(self.home / "worktrees")])
+        self.assert_refused(code, result, "overlap")
+        listing = subprocess.run(["git", "worktree", "list"], cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(len(listing.stdout.splitlines()), 1)
+        self.assertEqual(list((self.home / "worktrees").glob("*")), [])
+
+    def commit_all(self, message="more"):
+        subprocess.run(["git", "add", "-A"], cwd=self.project, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                        "commit", "-qm", message], cwd=self.project, check=True, capture_output=True)
+
+    def worktree_count(self):
+        listing = subprocess.run(["git", "worktree", "list"], cwd=self.project, capture_output=True, text=True)
+        return len(listing.stdout.splitlines())
+
+    def test_a_codex_worktree_round_still_refuses_the_projects_own_codex_config(self):
+        self.make_repo()
+        config = self.project / ".codex" / "config.toml"
+        config.parent.mkdir()
+        config.write_text('model = "test-model"\n', encoding="utf-8")
+        self.commit_all()
+        code, result = self.invoke("codex", extra=("--locked", "--write", "worktree"))
+        self.assert_refused(code, result, f"{self.project.as_posix()} has its own Codex config")
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertFalse((self.home / "worktrees").exists() and list((self.home / "worktrees").glob("*")))
+
+    def test_a_codex_worktree_round_looks_up_mcp_servers_from_the_project(self):
+        self.make_repo()
+        servers = json.dumps([{"name": "from-project", "enabled": True}])
+        with patch.dict(os.environ, {"FAKE_MCP": servers}):
+            code, result = self.invoke("codex", extra=("--write", "worktree"))
+        self.assert_answer(code, result)
+        probe = json.loads(self.mcp_invocation.read_text(encoding="utf-8"))
+        self.assertEqual(Path(probe["cwd"]).resolve(), self.project.resolve())
+        self.assertIn("mcp_servers.from-project.enabled=false", " ".join(self.invocation_record()["argv"]))
+
+    def test_a_round_that_fails_after_the_worktree_was_made_removes_the_pristine_worktree(self):
+        self.make_repo()
+        with patch.object(ask, "join_room", side_effect=ask.Fail("room unavailable")):
+            code, result = self.invoke("codex", extra=("--write", "worktree"))
+        self.assertEqual((code, result["ok"]), (2, False))
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertNotIn("council/", subprocess.run(["git", "branch"], cwd=self.project,
+                                                    capture_output=True, text=True).stdout)
+
+    def test_a_failed_follow_up_does_not_leave_a_dangling_worktree_in_the_record(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=("--write", "auto"))
+        with patch.object(ask, "join_room", side_effect=ask.Fail("room unavailable")):
+            code, result = self.invoke(extra=("--run-dir", first["run_dir"], "--write", "worktree"))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertNotIn("worktree", self.meta(first))
+
+    def test_a_failed_round_keeps_a_worktree_with_copied_files_and_says_where(self):
+        self.make_repo()
+        (self.project / "a.txt").write_text("changed\n")
+        with patch.object(ask, "join_room", side_effect=ask.Fail("room unavailable")):
+            code, result = self.invoke("codex", extra=("--write", "worktree", "--with-uncommitted"))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.worktree_count(), 2)
+        kept = next((self.home / "worktrees").glob("*"))
+        self.assertIn(kept.as_posix(), result["error"])
+
+    def test_a_refusal_after_the_guest_ran_never_takes_its_worktree_away(self):
+        self.make_repo()
+        with patch.object(ask, "read_verdict", side_effect=ask.Fail("refused after the round")):
+            code, result = self.invoke("codex", extra=("--write", "worktree"))
+        self.assertEqual(code, 2)
+        self.assertIn("refused after the round", result["error"])
+        self.assertEqual(self.worktree_count(), 2)          # the project and the guest's worktree
+        self.assertTrue(self.invocation.exists(), "the guest did run")
+
+    def test_a_guest_refused_at_launch_in_a_follow_up_takes_its_new_worktree_with_it(self):
+        self.make_repo()
+        _, first = self.invoke("codex", extra=("--write", "auto"))
+
+        def refuse(*_):
+            raise ask.Fail("refused at launch")
+
+        with patch.dict(ask.ROUND, {"codex": refuse}):
+            code, result = self.invoke(extra=("--run-dir", first["run_dir"], "--write", "worktree"))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.worktree_count(), 1)
+        self.assertNotIn("worktree", self.meta(first))
+        self.assertEqual(len(self.meta(first)["rounds"]), 1)
 
 
 if __name__ == "__main__":

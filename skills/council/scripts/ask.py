@@ -67,6 +67,8 @@ WINDOWS = os.name == "nt"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner as plan_runner  # noqa: E402
 import seats_new  # noqa: E402
+import usage  # noqa: E402
+import worktrees  # noqa: E402
 
 EXE = {seat: info["exe"] for seat, info in plan_runner.roster.SEATS.items()}
 
@@ -632,9 +634,19 @@ def claude_round(a, meta, n, files):
             files["answer"].write_text(res["result"], encoding="utf-8")       # kept as partial_answer on failure
         if res.get("is_error") or res.get("subtype") != "success":
             out["problem"] = out["problem"] or f"claude ended with an error: {str(res.get('result'))[:300]}"
+            # The result text can be model output: the log gets the prefix, and the text is read for quota only.
+            out["log_problem"], out["quota_text"] = "claude ended with an error", str(res.get("result"))
     elif not problem:
         out["problem"] = "claude produced no result"
     return out
+
+
+def refuse_escaping_symlinks(write):
+    links = seats_new.escaping_symlinks(write)
+    if links:
+        raise Fail(f"the write folder {fwd(write)} holds a symlink that points outside it "
+                   f"({links[0]}), so a write through it would change files elsewhere. "
+                   "Remove the link or give a folder without one.")
 
 
 # ---------------------------------------------------------------- opencode
@@ -646,12 +658,6 @@ def opencode_round(a, meta, n, files):
     read_dirs = list(dict.fromkeys([meta["cwd"]] + meta.get("read_dirs", []) + meta.get("write_dirs", [])
                                    + [fwd(run_dir)]))
     cwd = fwd(a.write) if a.write else meta["cwd"]
-    if a.write:
-        # OpenCode's edit rules match the path asked for, not where a symlink leads.
-        escapes = seats_new.escaping_symlinks(fwd(a.write))
-        if escapes:
-            raise Fail(f"the write folder has symlinks that lead outside it ({', '.join(escapes[:5])}); "
-                       "an OpenCode builder could write through them. Remove them or use another folder.")
     config_path = run_dir / f"r{n}-opencode.json"
     config_path.write_text(json.dumps(seats_new.opencode_config(read_dirs, a.write and fwd(a.write), workdir=cwd),
                                       indent=1), encoding="utf-8")
@@ -782,6 +788,8 @@ def work(a):
             profile = plan_runner.roster.resolve(ALIASES[name], CONFIG)
     if a.own and a.locked:
         raise Fail("--own and --locked are opposites; pass one")
+    if a.with_uncommitted and a.write != "worktree":
+        raise Fail("--with-uncommitted only goes with --write worktree")
     # A named or verified guest wins. A direct first Ask can discover a guest
     # from local sign-in checks without calling every model or changing preferences.
     seat_asked = (profile or {}).get("seat") or plan_runner.saved_guest(CONFIG, a.host)
@@ -813,6 +821,7 @@ def work(a):
     # rounds can never pick the same round number.
     lock = take_lock(run_dir)
     keep_lock = False
+    fresh_worktree = None       # a worktree made in this call, before any guest has used it
     try:
         (run_dir / "host.pid").write_text(str(os.getpid()), encoding="utf-8")
         meta_path = run_dir / "meta.json"
@@ -837,7 +846,7 @@ def work(a):
             if not seat:
                 raise Fail("name a seat (codex, gemini or claude), or pass --host to use the saved default guest; "
                            "`runner.py seats` shows what is installed and saved")
-            if any(x.name not in ("round.lock", "host.pid") for x in run_dir.iterdir()):
+            if any(x.name not in ("round.lock", "host.pid", "writing.json") for x in run_dir.iterdir()):
                 raise Fail(f"{run_dir} is not empty and holds no run record; give a new or empty folder for a new run")
             cwd = Path(a.cwd or os.getcwd())
             if not cwd.is_dir():
@@ -883,6 +892,22 @@ def work(a):
         # Work out the real write folder, then run every refusal on it, and only then create or
         # record anything: a refused round leaves no folder behind and no trace in the run record.
         automatic = a.write == "auto"
+        via_worktree = a.write == "worktree"
+        planned = None
+        if via_worktree:
+            if seat == "gemini" and not CONFIG.get("gemini_worktrees"):
+                raise Fail("gemini in a worktree has not been verified to stay out of the main repository's "
+                           ".git folder; use --write auto")
+            if meta.get("worktree"):
+                a.write = meta["worktree"]["path"]
+            else:
+                # Only planned here: the folder is made after every refusal below has passed.
+                try:
+                    planned = worktrees.plan(meta["cwd"], agent=meta.get("agent") or seat,
+                                             label=a.label or brief_src.stem)
+                except worktrees.WorktreeError as e:
+                    raise Fail(f"cannot make a worktree: {e}")
+                a.write = planned["path"]
         write = None
         if automatic:
             # A folder outside every project: safe for any seat, and the only confined choice for gemini.
@@ -891,12 +916,31 @@ def work(a):
                 f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{seat}-{slug(a.label or brief_src.stem)}-{secrets.token_hex(2)}")
         elif a.write:
             write = a.write
+        if write and meta.get("worktree") and Path(write).resolve() == Path(meta["worktree"]["path"]).resolve():
+            # A guest can rewrite a worktree's .git; never start another round in one that was.
+            try:
+                problem = worktrees.tampered(meta["worktree"]) if Path(write).is_dir() else "it was removed"
+            except worktrees.WorktreeError as e:
+                problem = str(e)
+            if problem:
+                raise Fail(f"the worktree of this run ({fwd(write)}) cannot be used again: {problem}; start a new run")
+        if write:
+            # Claim the folder before checking for rivals, so two rounds starting together see each other.
+            (run_dir / "writing.json").write_text(json.dumps({"write": str(Path(write).resolve())}), encoding="utf-8")
+        if write and not automatic and not via_worktree:
+            busy = worktrees.busy_writers(write, exclude=run_dir)
+            if busy:
+                raise Fail(f"another council round is writing into {fwd(write)} ({busy[0]}); "
+                           "use --write worktree so the two do not collide")
         if write and (inside(run_dir, write) or inside(write, run_dir)):
             raise Fail(f"the run folder {run_dir} and the write folder {fwd(write)} overlap, so the guest could "
                        "edit the runner's own records. Keep the two apart.")
+        if write and Path(write).is_dir():
+            refuse_escaping_symlinks(write)
         setup = guest_setup(a)
         if seat == "codex" and setup in (None, "locked"):
-            project = codex_project_config(write or meta["cwd"])
+            # A worktree does not exist yet, but it will hold the project's committed files: look there.
+            project = codex_project_config(meta["cwd"] if planned else write or meta["cwd"])
             if project:
                 raise Fail(f"{project} has its own Codex config (.codex/config.toml), which may start MCP servers "
                            "this script cannot switch off. Use another seat for this project.")
@@ -904,7 +948,8 @@ def work(a):
         if seat == "codex" and setup == "standard":
             try:    # which MCP servers to switch off; fails closed, before the folder exists
                 # asked from where the guest will run, or its nearest folder that exists yet
-                where = next(p for p in [Path(write).resolve(), *Path(write).resolve().parents] if p.is_dir())
+                here = Path(meta["cwd"] if planned else write).resolve()
+                where = next(p for p in [here, *here.parents] if p.is_dir())
                 a.mcp_off = plan_runner.codex_mcp_servers(seat_command("codex"), where)
             except plan_runner.RunError as e:
                 raise Fail(str(e))
@@ -914,6 +959,17 @@ def work(a):
             a.write = write
             if automatic:
                 meta["auto_write_dir"] = write
+            if planned:
+                try:
+                    meta["worktree"] = worktrees.create(meta["cwd"], agent=meta.get("agent") or seat,
+                                                        label=a.label or brief_src.stem,
+                                                        with_uncommitted=a.with_uncommitted, planned=planned,
+                                                        family=meta.get("family"))
+                except worktrees.WorktreeError as e:
+                    raise Fail(f"cannot make a worktree: {e}")
+                fresh_worktree = meta["worktree"]
+                # A new worktree holds the project's committed links (and copied ones): check it now that it exists.
+                refuse_escaping_symlinks(write)
             Path(write).mkdir(parents=True, exist_ok=True)
             if fwd(write) not in meta["write_dirs"]:
                 meta["write_dirs"].append(fwd(write))     # recorded before launch: a failed round may still have written
@@ -947,6 +1003,8 @@ def work(a):
                     except Exception:
                         pass
             raise
+        # The guest has run in it (or at least was started): nothing after this point may discard the tree.
+        fresh_worktree = None
 
         answer_text = ""
         if files["answer"].is_file():
@@ -970,6 +1028,10 @@ def work(a):
 
         # The conversation can go on only if this round confirmed its session id.
         warning = r.get("warning")
+        if meta.get("family") == "unknown":
+            warning = "; ".join(filter(None, [warning, "the guest's model family is unknown, so whether it is the "
+                                                       "host's own family cannot be told (same_family is null); give the "
+                                                       "agent a model or a family"]))
         verdict = read_verdict(answer_text) if ok else None
         new_session = r.get("session_id")
         if ok and prev_session and new_session != prev_session:
@@ -1000,9 +1062,27 @@ def work(a):
                  "tools_used": r.get("tools_used"), "note": r.get("note"), "verdict": verdict,
                  "answer": str(files["answer"]) if has_answer else None}
         meta["rounds"].append(entry)
+        logged_error = (error or "").split(" | stderr:")[0]      # the stderr tail can echo the prompt
+        if r.get("log_problem") and logged_error.startswith(r["log_problem"]):
+            logged_error = r["log_problem"]
+        usage.record({"agent": meta.get("agent"), "seat": seat, "family": meta.get("family"),
+                      "model": entry["model"], "mode": entry["mode"], "ok": ok,
+                      "seconds": entry["seconds"], "usage": entry["usage"],
+                      "error": logged_error or None, "run_dir": str(run_dir)},
+                     quota_text=f"{error or ''} {r.get('quota_text') or ''}")   # read for quota, never logged
         write_meta(meta_path, meta)
+    except Fail as e:
+        if fresh_worktree:      # refused before any guest used it: take it away again, never leave an orphan
+            why = worktrees.discard(fresh_worktree)
+            if why:
+                raise Fail(f"{e} (the new worktree {fresh_worktree['path']} was kept: {why})") from None
+            meta.pop("worktree", None)
+            if meta["rounds"]:
+                write_meta(meta_path, meta)
+        raise
     finally:
         (run_dir / "host.pid").unlink(missing_ok=True)
+        (run_dir / "writing.json").unlink(missing_ok=True)
         if not keep_lock:
             try:
                 lock.unlink()
@@ -1012,13 +1092,15 @@ def work(a):
     return {"ok": ok, "seat": seat, "agent": meta.get("agent"), "family": meta.get("family"),
             "round": n, "run_dir": str(run_dir),
             # True when the guest is the host's own family: a second look, not an outside view.
-            "same_family": bool(meta.get("host")) and
+            # None when the guest's family is not known: nobody can say whether it is the host's own.
+            "same_family": None if meta.get("family") == "unknown" else bool(meta.get("host")) and
                            plan_runner.roster.family_of(meta["host"]) == meta.get("family", seat),
             "answer": entry["answer"] if ok else None,
             "partial_answer": entry["answer"] if (not ok and has_answer) else None,
             "verdict": verdict, "can_continue": bool(meta.get("session_id")) and not keep_lock,
             "model": entry["model"], "model_source": entry["model_source"], "mode": entry["mode"],
             "write_dir": entry["write_dir"], "writable_area": entry["writable_area"],
+            "worktree": meta.get("worktree"),
             "beyond_write_folder": ([x for x in a.allow if x in ("shell", "project-writes", "images")]
                                     + (["own-setup"] if own_setup(a) else [])) or None,
             "guest_setup": guest_setup(a),
@@ -1115,8 +1197,11 @@ def main(argv=None):
     ap.add_argument("--label", help="short name used in the default run folder")
     ap.add_argument("--cwd", help="project folder the agent works from (default: current folder)")
     ap.add_argument("--read", action="append", default=[], help="another folder the agent may read (repeatable)")
-    ap.add_argument("--write", help="the one folder the agent may write into, or 'auto' for a new folder outside "
-                                    "every project. Without it the round is read-only.")
+    ap.add_argument("--write", help="the one folder the agent may write into, 'auto' for a new folder outside "
+                                    "every project, or 'worktree' for a git worktree of --cwd outside the project. "
+                                    "Without it the round is read-only.")
+    ap.add_argument("--with-uncommitted", action="store_true",
+                    help="with --write worktree: copy the project's uncommitted and untracked files into the new worktree")
     ap.add_argument("--allow", action="append", default=[],
                     help="extra abilities, each needing the user's OK. "
                          "gemini: images, web, shell, project-writes. claude: shell. (repeatable)")

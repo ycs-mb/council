@@ -40,8 +40,7 @@ def opencode_config(read_dirs, write_dir, workdir=None):
     its absolute path.
     """
     base = [_rule(a, "*", "deny") for a in DENY_ALL]
-    # No grep: it runs ripgrep with hidden files included, which would print .env contents past the
-    # read deny below. read and glob are enough to review.
+    # No `grep`: it is ripgrep with hidden files on, so it would read the .env files the rules below deny.
     reads = [_rule("read", "*", "allow"), _rule("glob", "*", "allow")]
     for d in read_dirs:
         reads += [_rule("external_directory", s + "/**", "allow") for s in _spellings(d)]
@@ -55,43 +54,26 @@ def opencode_config(read_dirs, write_dir, workdir=None):
             edits += [_rule("external_directory", w + "/**", "allow"), _rule("edit", w + "/**", "allow")]
         if workdir and os.path.realpath(workdir) == os.path.realpath(write_dir):
             edits.append(_rule("edit", "**", "allow"))
-            root = os.path.realpath(write_dir)
             for d in read_dirs:
                 real = os.path.realpath(d)
-                if real == root:
+                if real == os.path.realpath(write_dir):
                     continue
                 edits += [_rule("edit", s + "/**", "deny") for s in _spellings(d)]
-                # Inside the starting folder paths match relative, so an absolute deny would miss a
-                # read folder nested in the write folder: deny it by its relative path as well.
-                if real.startswith(root + os.sep):
-                    edits.append(_rule("edit", os.path.relpath(real, root) + "/**", "deny"))
-        # The repository's own metadata is never the guest's to change (hooks, config, refs).
-        edits += [_rule("edit", ".git", "deny"), _rule("edit", ".git/**", "deny")]
-        edits += [_rule("edit", s + "/.git/**", "deny") for s in _spellings(write_dir)]
+                # Inside the starting folder a path is matched relative to it, so a read folder that sits
+                # in the write folder is only protected by its relative path (the absolute deny never applies).
+                rel = os.path.relpath(real, os.path.realpath(write_dir))
+                if not rel.startswith(".."):
+                    edits.append(_rule("edit", rel.replace(os.sep, "/") + "/**", "deny"))
+        # Git data in the write folder is never the guest's to change (hooks and config run later, outside it).
+        for w in _spellings(write_dir):
+            edits += [_rule("edit", w + "/.git/**", "deny"), _rule("edit", w + "/.git", "deny")]
+        edits += [_rule("edit", ".git/**", "deny"), _rule("edit", ".git", "deny"), _rule("edit", "**/.git/**", "deny")]
         agents["council-build"] = {"description": "Council builder held to one folder", "mode": "primary",
                                    "permissions": base + reads + secrets + edits}
     return {"$schema": "https://opencode.ai/config.json",
             "policies": [_rule("mcp.use", "*", "deny"), _rule("skill.use", "*", "deny"),
                          _rule("plugin.use", "*", "deny")],
             "agents": agents}
-
-
-def escaping_symlinks(folder, limit=20):
-    """Symlinks under `folder` that resolve outside it: a guest allowed to write there could follow one
-    out. Returns up to `limit` of them, relative to the folder; empty when the folder is safe."""
-    root = os.path.realpath(folder)
-    found = []
-    for dirpath, dirnames, filenames in os.walk(folder):
-        dirnames[:] = [d for d in dirnames if d != ".git"]
-        for name in dirnames + filenames:
-            path = os.path.join(dirpath, name)
-            if os.path.islink(path):
-                target = os.path.realpath(path)
-                if target != root and not target.startswith(root + os.sep):
-                    found.append(os.path.relpath(path, folder))
-                    if len(found) >= limit:
-                        return found
-    return found
 
 
 def opencode_env(config_path):
@@ -110,48 +92,88 @@ def opencode_args(*, model, agent, brief, session):
     return argv + [OPENCODE_POINTER.format(brief=brief)]
 
 
-REVIEW_SCAN = 256 * 1024     # a review sits at the end of a reply; never parse more than this
-_FENCE = re.compile(r"```(?:json)?\s*\n(.*?)\n\s*```", re.S)
+def escaping_symlinks(folder):
+    """Every symlink under `folder` whose target is not inside it (or does not exist). A write round
+    through such a link would change files outside the folder the guest was given."""
+    root = os.path.realpath(folder)
+    found = []
+    for here, dirs, files in os.walk(folder, followlinks=False):
+        for name in dirs + files:
+            path = os.path.join(here, name)
+            if os.path.islink(path):
+                target = os.path.realpath(path)
+                if target != root and not target.startswith(root + os.sep):
+                    found.append(path)
+        # a link to a folder is listed in dirs but never descended into (followlinks=False)
+    return found
 
 
-def _parse(chunk):
+REPLY_SCAN_LIMIT = 256 * 1024     # only the end of a reply is searched for the review
+_DECODE_ATTEMPTS = 1000           # failed starts tried before giving up; keeps a hostile reply linear
+
+
+def _loads(text):
     try:
-        value = json.loads(chunk)
+        return json.loads(text)
     except (ValueError, RecursionError):
         return None
-    return value if isinstance(value, dict) and "verdict" in value else None
+
+
+def _is_review(value):
+    return isinstance(value, dict) and "verdict" in value
 
 
 def extract_review(text, valid=None):
-    """The review object in a reply. The whole reply (fences removed) is tried first, then the last
-    fenced block. Only then are embedded objects searched, and exactly one of them may pass `valid`
-    (when given) or carry a "verdict": a guest quoting a verdict object from the repository must not
-    win by being last. Only the last REVIEW_SCAN characters are read, and deep nesting is refused
-    without a traceback. ValueError when there is no single review."""
-    text = text[-REVIEW_SCAN:]
-    ok = valid or (lambda v: True)
-    stripped = _FENCE.sub(lambda m: m.group(1), text.strip())
-    for chunk in [stripped] + [m.group(1) for m in _FENCE.finditer(text)][-1:]:
-        value = _parse(chunk.strip())
-        if value is not None and ok(value):
-            return value
-    decoder = json.JSONDecoder()
-    candidates, seen_end = [], -1
-    for m in re.finditer(r"\{", text):
-        if m.start() < seen_end:          # inside an object already found
-            continue
+    """The one review object in a reply. These CLIs have no schema flag, so the reply is searched.
+
+    The whole reply (a code fence around it removed) is tried first. Otherwise every top-level JSON
+    object with a "verdict" in the last 256 KB is a candidate, and exactly one may pass `valid` (a
+    callable that raises when the review is not valid; None accepts any): a guest that quotes a verdict
+    object from the repository next to its own review cannot pick which one counts. When no candidate
+    passes but there is only one, that one is returned so the caller can say what is wrong with it.
+    Deep nesting and brace floods raise ValueError like any other reply without a review.
+    """
+    text = (text or "")[-REPLY_SCAN_LIMIT:]
+
+    def passes(value):
+        if valid is None:
+            return True
         try:
-            value, end = decoder.raw_decode(text, m.start())
+            valid(value)
+            return True
+        except Exception:      # the validator's own error type; any failure means "not a valid review"
+            return False
+
+    whole = text.strip()
+    if whole.startswith("```"):
+        whole = re.sub(r"^```[A-Za-z0-9_-]*[ \t]*\n?", "", whole)
+        whole = re.sub(r"\n?```\s*$", "", whole).strip()
+    value = _loads(whole)
+    if _is_review(value) and passes(value):
+        return value
+    decoder, found, pos, attempts = json.JSONDecoder(), [], 0, 0
+    while attempts < _DECODE_ATTEMPTS:
+        start = text.find("{", pos)
+        if start < 0:
+            break
+        try:
+            value, end = decoder.raw_decode(text, start)
         except (ValueError, RecursionError):
+            attempts += 1
+            pos = start + 1
             continue
-        if isinstance(value, dict) and "verdict" in value:
-            seen_end = end
-            if ok(value):
-                candidates.append(value)
-    if len(candidates) == 1:
-        return candidates[0]
-    raise ValueError("no JSON review object in the reply" if not candidates
-                     else f"{len(candidates)} review objects in the reply; cannot tell which is the answer")
+        pos = end                      # the inside of a parsed object is not a separate candidate
+        if _is_review(value):
+            found.append(value)
+    good = [v for v in found if passes(v)]
+    if len(good) == 1:
+        return good[0]
+    if len(good) > 1:
+        raise ValueError(f"more than one valid review object in the reply ({len(good)}); reply with only one")
+    if len(found) == 1:
+        return found[0]
+    raise ValueError("no JSON review object in the reply" if not found else
+                     f"none of the {len(found)} JSON objects with a verdict is a valid review")
 
 
 def _events(stream):
@@ -225,26 +247,25 @@ COPILOT_POINTER = ("Read the file {brief} with your view tool and follow it exac
                    "ask questions. A refused call returns an error: note it and carry on.")
 # Copilot refuses a lower cap at launch ("Use at least 30 AI credits"), checked live on 1.0.128.
 COPILOT_MIN_CREDITS = 30
-# Verified live: with COPILOT_ALLOW_PROCESS_SPAWN=0 the user's plugin MCP server could not start, and
-# nothing else spawned. The rest override anything inherited (names from `copilot help environment`,
-# 1.0.128): no inherited allow-all, no plugin discovery, no plugin or CLI updates during a round.
+# ALLOW_PROCESS_SPAWN was verified live: the user's plugin MCP server could not start, and nothing else
+# spawned. The others are named in `copilot help environment` for 1.0.128: ALLOW_ALL=false overrides an
+# inherited allow-all (exactly "true" would also trust the folder and load its hooks), PLUGIN_DIR_ONLY turns
+# off automatic plugin discovery, AUTO_UPDATE=false stops a download at launch.
 COPILOT_ENV = {"COPILOT_ALLOW_PROCESS_SPAWN": "0", "COPILOT_ALLOW_ALL": "false",
                "COPILOT_PLUGIN_DIR_ONLY": "true", "COPILOT_AUTO_UPDATE": "false"}
-# The only tools the model is shown (`--available-tools`); names from the tool list of a live session.
-COPILOT_READ_TOOLS = ("view", "glob", "rg")
-# Deny rules win over every allow. read(.env) matches a file of that name in any folder.
-COPILOT_DENY = ("shell", "write", "memory", "url", "read(.env)", "read(.env.*)")
+# `read(.env)` matches a file of that name in any folder; `url` is every URL the shell and web tools could fetch.
+COPILOT_DENY = ("shell", "write", "memory", "url", "read(.env)", "read(.env.*)", "read(*.env)")
+# The only tools the model is offered: the file viewer and a file-name finder (names as listed live).
+COPILOT_TOOLS = ("view", "glob")
 
 
 def copilot_args(*, model, brief, run_dir, repo, read_dirs, session, max_credits):
     argv = ["-p", COPILOT_POINTER.format(brief=brief), "-C", repo, "--output-format", "json",
             "--no-ask-user", "--no-custom-instructions", "--disable-builtin-mcps", "--no-auto-update",
-            "--disallow-temp-dir"]
-    for tool in COPILOT_READ_TOOLS:
-        argv += ["--available-tools", tool]
+            "--disallow-temp-dir", "--session-id", session]
     for rule in COPILOT_DENY:
         argv += ["--deny-tool", rule]
-    argv += ["--session-id", session]
+    argv += ["--available-tools", *COPILOT_TOOLS]
     for d in list(read_dirs) + [run_dir]:
         argv += ["--add-dir", d]
     if model:

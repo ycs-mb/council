@@ -95,6 +95,10 @@ These shaped the Gemini seat and are the reason it is stricter than it first loo
 
 This release was built with it: a plan reviewed by Gemini through `ask.py` (two rounds, both `REVISE`), the `ask.py` test suite written by Codex as a hand-off in a staging folder (two rounds, ten real defects found in `ask.py`), the README artwork drawn twice blind and compared, and the finished branch inspected twice by Codex through `runner.py inspect` (both `REVISE`; the fixes made after the second inspection have not been inspected again).
 
+### Jev routing backend
+
+Not measured yet. `route.py` is tested only against a local fake server; no call has been made to the real API. To measure: run each task in `skills/council/references/routing-samples.md` through `route.py` with a real `JEV_API_KEY`, and record Jev's route, confidence and latency against the expected class. Keep the backend on only if agreement on accepted suggestions is at least 90% and latency is well under the host's own routing time.
+
 ## Limits
 
 - Every live check ran on Windows. macOS and Linux have the fake-CLI tests only. Antigravity's permission rules are its own and should behave the same there; that is not verified.

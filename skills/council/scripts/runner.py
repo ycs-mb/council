@@ -23,13 +23,18 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import roster  # noqa: E402
+import route  # noqa: E402
 import seats_new  # noqa: E402
+import usage  # noqa: E402
+import worktrees  # noqa: E402
 
 PROVIDERS = tuple(roster.SEATS)
 # Seats that can host a session and be the default guest. OpenCode and Copilot are guests only, and
 # they are never picked automatically: they run many model families, so they are named as agents.
 HOSTS = ("claude", "codex", "gemini")
 GUEST_PREFERENCE = ("gemini", "codex", "claude")
+# Seats whose usage limit belongs to the account, not to one model.
+ACCOUNT_WIDE = ("codex", "gemini", "opencode", "copilot")
 # The Gemini family is reached through the Antigravity CLI, whose executable is `agy`.
 EXECUTABLE = {seat: info["exe"] for seat, info in roster.SEATS.items()}
 SEVERITIES = ("high", "medium", "low")
@@ -86,7 +91,7 @@ def save(path: Path, value) -> None:
 
 
 def council_home() -> Path:
-    return Path(os.environ.get("COUNCIL_HOME") or os.environ.get("JURY_HOME") or Path.home() / ".council")
+    return usage.council_home()
 
 
 def slug(s):
@@ -326,14 +331,6 @@ def snapshot(repo: Path, base: str) -> dict:
     value = {"base": base_id, "files": files, "diff_sha256": digest(diff)}
     value["sha256"] = digest(json.dumps(value, sort_keys=True).encode())
     return value
-
-
-def review_passes(value) -> bool:
-    try:
-        validate_review(value)
-    except RunError:
-        return False
-    return True
 
 
 def validate_review(value) -> dict:
@@ -615,7 +612,7 @@ def parse_result(provider: str, mode: str, run_dir: Path, expected_session=None)
             raise RunError(f"{provider} did not finish successfully: {got['error']}")
         session = got["session_id"]
         try:
-            value = seats_new.extract_review(got["text"], valid=review_passes)
+            value = seats_new.extract_review(got["text"], validate_review)
         except ValueError:
             raise InvalidReview("No structured review in the reply.", session) from None
         metadata = {"usage": got["usage"], "observed_models": [got["model"]] if got["model"] else [],
@@ -678,8 +675,33 @@ def previous_record(path: Path, repo: Path, plan: Path, provider: str, mode: str
     return record
 
 
+def retry_budget(timeout, elapsed) -> int:
+    """Seconds the one retry may take: what is left of the round's timeout, so a retry never doubles it."""
+    left = int(timeout - elapsed)
+    if left < 30:
+        raise RunError(f"no time left for the retry ({int(elapsed)}s of {timeout}s used); raise --timeout or retry later.")
+    return left
+
+
+def claim_repo(repo: Path) -> Path:
+    """Make a build visible to worktrees.busy_writers (and so to ask.py's refusals) for as long as it
+    runs: a host.pid and a writing.json in a folder under runs/<day>/, where ask.py looks. Removed by release_claim."""
+    day = council_home() / "runs" / datetime.now().strftime("%Y%m%d")
+    day.mkdir(parents=True, exist_ok=True)
+    claim = Path(tempfile.mkdtemp(prefix="claudex-build-", dir=day))
+    (claim / "host.pid").write_text(str(os.getpid()), encoding="utf-8")
+    (claim / "writing.json").write_text(json.dumps({"write": str(repo)}), encoding="utf-8")
+    return claim
+
+
+def release_claim(claim: Path | None) -> None:
+    if claim:
+        shutil.rmtree(claim, ignore_errors=True)
+
+
 def run(args) -> int:
-    repo = Path(args.repo).resolve(strict=True)
+    # Before any git: a guest can rewrite the .git of a council worktree, and git obeys it.
+    repo = worktrees.refuse_council_worktree(Path(args.repo).resolve(strict=True))
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repo, capture_output=True, timeout=30)
     if top.returncode == 0 and Path(top.stdout.decode().strip()).resolve() != repo:
         # Snapshot paths are repository-root relative, so a subfolder would be misread.
@@ -704,7 +726,12 @@ def run(args) -> int:
         except KeyError:
             ok = False
         reviewer = reviewer if ok else None
-    roles = resolve_roles(args.host, reviewer=reviewer, builder=args.builder,
+    # Council worktrees made at this base record who built in them. That builder is who the inspector
+    # must differ from, whatever --builder says, and it is the default when --builder is not given.
+    built_here = []
+    if args.mode == "inspect" and args.base:
+        built_here = worktrees.builders_at(repo, git(repo, "rev-parse", "--verify", args.base + "^{commit}").decode().strip())
+    roles = resolve_roles(args.host, reviewer=reviewer, builder=args.builder or (built_here[0]["agent"] if built_here else None),
                           inspector=args.inspector, config=config)
     agent = args.provider or (roles["builder"] if args.mode == "build" else
                               roles["inspector"] if args.mode == "inspect" else roles["reviewer"])
@@ -724,6 +751,11 @@ def run(args) -> int:
         raise RunError("Plan review must use another model family than the planner/host.")
     if args.mode == "inspect" and profile["family"] == builder_family and not same_family:
         raise RunError("Inspection must use another model family than the builder.")
+    if args.mode == "inspect" and not same_family:
+        for built in built_here:
+            if built["family"] not in (None, "unknown") and built["family"] == profile["family"]:
+                raise RunError(f"Inspection must use another model family than the builder: '{built['agent']}' "
+                               f"({built['family']}) built in a council worktree at this base, and '{agent}' is the same family.")
     if args.mode == "build" and agent != roles["builder"]:
         raise RunError("Build provider must match the builder. Use --builder to change both roles.")
     if args.mode == "build" and "build" not in profile["roles"]:
@@ -792,6 +824,8 @@ def run(args) -> int:
     if room:
         record["room"] = slug(room)
     save(run_dir / "result.json", record)
+    stderr_tail = ""
+    claim = claim_repo(repo) if args.mode == "build" else None
     try:
         save(run_dir / "schema.json", REVIEW_SCHEMA)
         instructions = (
@@ -866,9 +900,14 @@ def run(args) -> int:
         print(json.dumps({"provider": provider, "model": args.model or "CLI default (unresolved)",
                           "mode": args.mode, "artifacts": str(run_dir)}), flush=True)
         child_env = guest_env(provider, run_dir) or provider_env(provider, prefix, config)
+        launched = time.time()
         code = execute(argv, prompt, repo, run_dir, args.timeout, child_env=child_env)
         record["exit_code"] = code
         if code:
+            try:    # read for a quota message only; stderr can echo the prompt, so it is never logged
+                stderr_tail = (run_dir / "stderr.txt").read_text(encoding="utf-8", errors="replace")[-2000:]
+            except OSError:
+                pass
             raise RunError(f"{provider} exited {code}; inspect stdout.txt and stderr.txt.")
         try:
             parsed = parse_result(provider, args.mode, run_dir, session)
@@ -884,7 +923,8 @@ def run(args) -> int:
                                     brief="retry.txt", **guest)
             save(run_dir / "command-retry.json", argv)
             record.update(retried=True, first_error=str(bad))
-            code = execute(argv, "", repo, run_dir, args.timeout, child_env=child_env)
+            code = execute(argv, "", repo, run_dir, retry_budget(args.timeout, time.time() - launched),
+                           child_env=child_env)
             record["exit_code"] = code
             if code:
                 raise RunError(f"{provider} exited {code} on the retry; inspect stdout.txt and stderr.txt.") from None
@@ -896,6 +936,11 @@ def run(args) -> int:
             if seen != "unknown" and seen != profile["family"]:
                 raise RunError(f"{provider} answered with {observed} ({seen} family), not the {profile['family']} "
                                "family this role was checked against; refusing the result.")
+            if seen == "unknown" and observed.strip().lower() != str(args.model or "").strip().lower():
+                # An id whose vendor cannot be read proves nothing, unless it is the model this role was asked for.
+                raise RunError(f"{provider} answered with {observed}, a model that cannot be tied to the "
+                               f"{profile['family']} family this role was checked against, and not the "
+                               f"{args.model} it was asked for; refusing the result.")
         if digest(plan.read_bytes()) != record["plan_sha256"]:
             raise RunError("Plan changed during the run; result cannot approve the current plan.")
         if before and snapshot(repo, args.base)["sha256"] != before["sha256"]:
@@ -907,8 +952,15 @@ def run(args) -> int:
         record["status"] = "completed"
     except (RunError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         record.update(status="failed", error=str(exc))
+    finally:
+        release_claim(claim)
     record["elapsed_seconds"] = round(time.time() - record["started_at"], 2)
     save(run_dir / "result.json", record)
+    usage.record({"agent": record.get("agent"), "seat": record["provider"], "family": record.get("family"),
+                  "model": record.get("requested_model"), "mode": record["mode"],
+                  "ok": record["status"] == "completed", "seconds": record["elapsed_seconds"],
+                  "usage": record.get("usage"), "error": record.get("error"),
+                  "run_dir": str(run_dir)}, quota_text=f"{record.get('error') or ''} {stderr_tail}")
     if room:
         # Notes are for the host only. Never include them in the approval or a guest prompt.
         record["user_notes"] = take_notes(room) or None
@@ -919,7 +971,7 @@ def run(args) -> int:
 
 # None: the CLI has no cheap local sign-in check, so the answer is "unknown" rather than a guess.
 SIGN_IN_CHECK = {"codex": ["login", "status"], "claude": ["auth", "status"], "gemini": ["models"],
-                 "opencode": None, "copilot": None}   # `opencode auth list` exits 0 with no credentials
+                 "opencode": None, "copilot": None}   # `opencode auth list` exits 0 with nothing configured
 
 
 def windows_claude_candidate(prefix: list[str]) -> bool:
@@ -1050,9 +1102,55 @@ def seats_report(host: str | None) -> dict:
             "same_family_fallback": fallback}
 
 
+def router_flags(args) -> tuple:
+    return (("--router", args.router), ("--router-threshold", args.router_threshold),
+            ("--router-base-url", args.router_base_url), ("--router-model", args.router_model))
+
+
+def apply_router(config: dict, args) -> bool:
+    """Save the optional routing backend's settings. The API key is never stored: it lives in JEV_API_KEY."""
+    given = [flag for flag, value in router_flags(args) if value is not None]
+    if not given:
+        return False
+    if args.router == "host":
+        if len(given) > 1:
+            raise RunError("setup: --router host turns the routing backend off and takes no other router flag.")
+        for key in ("router", "router_threshold", "router_base_url", "router_model"):
+            config.pop(key, None)
+        return True
+    try:
+        if args.router_threshold is not None:
+            threshold = float(args.router_threshold)
+            if not 0 <= threshold <= 1:                      # also false for nan
+                raise ValueError
+            config["router_threshold"] = threshold
+    except ValueError:
+        raise RunError("setup: --router-threshold must be a number from 0 to 1 (router).") from None
+    try:
+        if args.router_base_url is not None:
+            config["router_base_url"] = route.validate_base_url(args.router_base_url)
+        if args.router_model is not None:
+            config["router_model"] = route.validate_model(args.router_model)
+    except ValueError as exc:
+        raise RunError(f"setup: {exc} (router).") from None
+    if args.router:
+        config["router"] = args.router
+        if not os.environ.get(route.KEY_ENV, "").strip():
+            print(f"claudex-loop: the Jev router reads its key from {route.KEY_ENV} in the environment, which is not "
+                  "set; until it is, every route falls back to the host.", file=sys.stderr)
+    return True
+
+
 def save_setup(args) -> dict:
     guest = args.default_guest
     config = load_config(for_update=True)
+    routed = apply_router(config, args)
+    if args.delegate_workspace:
+        config["delegate_workspace"] = args.delegate_workspace
+        if not (guest or args.seats or args.build_connectors or args.windows_claude_login is not None):
+            config.setdefault("version", 1)      # a workspace choice alone keeps the existing lineup
+            save_config(config)
+            return config
     if args.windows_claude_login is not None:
         if args.windows_claude_login == "auto":
             config.pop("windows_claude_login", None)
@@ -1063,6 +1161,10 @@ def save_setup(args) -> dict:
             config.setdefault("version", 1)
             save_config(config)
             return config
+    if routed and not (guest or args.seats or args.build_connectors):
+        config.setdefault("version", 1)          # router settings alone keep the existing lineup
+        save_config(config)
+        return config
     if not guest:
         raise RunError("setup needs --default-guest: another provider, or the host's own family for a "
                        "fresh copy of the same tool.")
@@ -1106,7 +1208,9 @@ def save_agent(args) -> dict:
         raise RunError("setup: --add-agent and --remove-agent cannot be used together. Run them one at a time.")
     mixed = [flag for flag, value in (("--default-guest", args.default_guest), ("--seats", args.seats),
                                       ("--build-connectors", args.build_connectors),
-                                      ("--windows-claude-login", args.windows_claude_login)) if value is not None]
+                                      ("--windows-claude-login", args.windows_claude_login),
+                                      ("--delegate-workspace", args.delegate_workspace)) + router_flags(args)
+             if value is not None]
     if mixed:
         raise RunError(f"setup: {', '.join(mixed)} cannot be combined with --add-agent or --remove-agent, "
                        "which change only the roster. Run them as separate setup calls.")
@@ -1148,15 +1252,26 @@ def alias_clash(name: str, seat: str) -> str | None:
 
 def agents_report() -> dict:
     config = load_config()
+    today = usage.summary()
+    # Quota is per account: a hit by any agent, or the bare seat, on the same seat counts for all of them.
+    # Claude limits are per model, so only the agent's own hit counts there.
+    seat_hit = {seat: any(v["seat"] == seat and v["quota_hit"] for v in today.values()) for seat in roster.SEATS}
+    listed = {}
+    for name in roster.agents(config):
+        info = roster.resolve(name, config)
+        info["today"] = today.get(name, {})
+        shared = info["seat"] in ACCOUNT_WIDE and seat_hit[info["seat"]]
+        info["available"] = not (info["today"].get("quota_hit") or shared)   # a guess; the host may override
+        listed[name] = info
     return {"config_path": str(council_home() / "config.json"),
             "seats": {s: {"name": i["name"], "family": i["family"]} for s, i in roster.SEATS.items()},
-            "agents": {n: roster.resolve(n, config) for n in roster.agents(config)},
+            "router": route.describe(config), "agents": listed, "seat_quota_hit": seat_hit, "seats_today": {s: today.get(s, {}) for s in roster.SEATS},
             "skipped": roster.check_agents(config)[1]}
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup", "agents"))
+    parser.add_argument("mode", choices=("roles", "review", "build", "inspect", "check", "seats", "setup", "agents", "worktrees"))
     parser.add_argument("--host", choices=HOSTS,
                         help="Actual host of the user conversation; do not infer from installed binaries.")
     parser.add_argument("--builder", type=str.lower, help="Builder: a seat or an agent name.")
@@ -1165,8 +1280,19 @@ def main(argv=None) -> int:
     parser.add_argument("--default-guest", choices=HOSTS, help="setup: the outside agent to use by default.")
     parser.add_argument("--windows-claude-login", choices=("auto", "on", "off"),
                         help="setup: native Claude Code can use an existing Windows login when signed out (auto by default).")
+    parser.add_argument("--delegate-workspace", choices=("worktree", "same", "ask"),
+                        help="setup: where a delegated build works by default: its own git worktree, the same tree, or ask each time.")
+    parser.add_argument("--prune", action="store_true",
+                        help="worktrees: report merged, clean council worktrees that could be removed.")
+    parser.add_argument("--yes", action="store_true",
+                        help="worktrees --prune: actually remove them, after the user has confirmed the list.")
     parser.add_argument("--build-connectors", choices=("on", "off"),
                         help="setup: whether a guest that builds gets the user's MCP servers and connectors.")
+    parser.add_argument("--router", choices=("host", "jev"),
+                        help="setup: who proposes routes: the host alone (default), or the optional Jev backend.")
+    parser.add_argument("--router-threshold", help="setup: lowest confidence from 0 to 1 at which a Jev route is proposed (default 0.8).")
+    parser.add_argument("--router-base-url", help="setup: Jev API address (https; http only to localhost).")
+    parser.add_argument("--router-model", help="setup: Jev model id (default jev-1.14.0).")
     parser.add_argument("--seats", help="setup: comma-separated providers that take part (default: installed).")
     parser.add_argument("--add-agent", type=str.lower, help="setup: add or replace a named agent in the roster.")
     parser.add_argument("--remove-agent", type=str.lower, help="setup: remove a named agent from the roster.")
@@ -1201,6 +1327,19 @@ def main(argv=None) -> int:
             raise RunError("Timeout must be positive.")
         if args.windows_claude_login is not None and args.mode != "setup":
             raise RunError("Use setup to save the Windows Claude login preference.")
+        if any(v is not None for _, v in router_flags(args)) and args.mode != "setup":
+            raise RunError("Use setup to save the routing backend settings.")
+        if args.delegate_workspace and args.mode != "setup":
+            raise RunError("Use setup to save the delegated-build workspace preference.")
+        if (args.prune or args.yes) and args.mode != "worktrees":
+            raise RunError("--prune and --yes belong to the worktrees command.")
+        if args.yes and not args.prune:
+            raise RunError("--yes only goes with --prune: it confirms removing the worktrees that --prune lists.")
+        if args.mode == "worktrees":
+            repo = Path(args.repo).resolve()
+            out = worktrees.prune(repo, yes=args.yes) if args.prune else {"worktrees": worktrees.listing(repo)}
+            print(json.dumps(out, indent=2))
+            return 0
         if args.mode == "seats":
             print(json.dumps(seats_report(args.host), indent=2))
             return 0
@@ -1225,7 +1364,7 @@ def main(argv=None) -> int:
                                            args.inspector, load_config()), indent=2))
             return 0
         return run(args)
-    except (RunError, OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (RunError, worktrees.WorktreeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"claudex-loop: {exc}", file=sys.stderr)
         return 1
 

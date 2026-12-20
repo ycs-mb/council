@@ -104,7 +104,7 @@ How hard the folder boundary is depends on the family and the setup, and each se
 - **Claude** is cleanly limited by its tool list in the standard setup. With your own setup turned on it follows your own permission mode, so the folder is where it works, not a wall.
 - **Gemini** through Antigravity cannot run commands as a reviewer, and can only be held to a folder outside your project, so its builds land in a staging folder and get copied in. With your own setup or a shell turned on, its shell is not held to that folder.
 - **OpenCode** (any model it knows: DeepSeek, Kimi, GLM, Qwen, MiniMax, even a Claude or GPT model through it) is limited by a per-run permission file that denies everything and then allows reading the folders it was given. A reviewer has no shell, no web and no Code Mode; a builder can edit only inside its own folder and has no shell. Both were verified live with a free model. It is not guaranteed hook-free: your OpenCode plugins are denied, but whether one's startup hook runs was not checked.
-- **GitHub Copilot** only gives opinions. Writes, commands and memories are denied, child processes are blocked, and every round is capped in AI credits (Copilot's own minimum is 30). Your approved URLs and personal skills stay visible to it.
+- **GitHub Copilot** only gives opinions. Writes, commands, memories, web access and `.env` files are denied, it is offered only a file viewer and a file finder, child processes and plugin discovery are blocked, and every round is capped in AI credits (Copilot's own minimum is 30). Your personal skills stay visible to it.
 
 Every result reports the setup a guest actually had and anything that could act outside its folder.
 
@@ -164,13 +164,16 @@ python skills/council/scripts/runner.py setup --host claude --default-guest gemi
 | Agent | Seat | Model | Roles | Cost |
 |---|---|---|---|---|
 | `opus` | claude | `opus` (effort high) | consult, build | premium |
+| `sonnet` | claude | `sonnet` | build | premium |
 | `haiku` | claude | `haiku` | build | low |
-| `codex-fast` | codex | small GPT (your choice) | consult, build | free |
-| `agy-pro` | gemini | Gemini Pro | consult | free |
+| `codex-fast` | codex | the CLI's default, or a small model you pick | consult, build | free |
+| `agy-pro` | gemini | the CLI's default, or a Gemini Pro from `agy models` | consult | free |
 | `oc-deepseek`, `oc-kimi`, `oc-glm`, `oc-qwen`, `oc-minimax` | opencode | one OpenRouter model each | consult | low |
 | `oc-free` | opencode | a free OpenRouter model | consult | free |
 | `oc-coder` | opencode | the builder picked by `bakeoff.py` | build | low |
-| `copilot-std` | copilot | Copilot's default | consult | scarce |
+| `copilot-std` | copilot | Copilot's default (family unknown; Ask rounds only) | consult | scarce |
+
+The full set of `--add-agent` lines is in [`SKILL.md`](skills/council/SKILL.md#named-agents); paste the ones you want. Council does not add them for you. For example:
 
 ```text
 python skills/council/scripts/runner.py setup --host claude --add-agent haiku --seat claude --model haiku --roles build --cost low

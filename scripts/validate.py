@@ -40,14 +40,29 @@ def validate(root=ROOT):
                 errors.append(f"{folder}: missing name/version")
         except (OSError, ValueError) as exc:
             errors.append(f"{folder}: {exc}")
+    versions = {}
+    for folder in (".claude-plugin", ".codex-plugin"):
+        try:
+            versions[folder] = json.loads((root / folder / "plugin.json").read_text(encoding="utf-8")).get("version")
+        except (OSError, ValueError):
+            pass
+    if len(set(versions.values())) > 1:
+        errors.append(f"plugin manifests disagree on version: {versions}")
     marketplace = json.loads((root / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
     if marketplace["plugins"][0]["name"] != "claudex-loop":
         errors.append("Claude marketplace plugin name mismatch")
+    council = "skills/council/"
     for script in ("skills/council/scripts/runner.py", "skills/council/scripts/ask.py", "skills/council/scripts/watch.py",
                    "skills/council/scripts/challenge.py", "skills/council/scripts/seats_new.py",
+                   "skills/council/scripts/route.py", "skills/council/scripts/roster.py",
+                   "skills/council/scripts/usage.py", "skills/council/scripts/worktrees.py",
+                   "skills/council/scripts/bakeoff.py",
                    "skills/claudex-loop/scripts/runner.py"):
         if not (root / script).is_file():
             errors.append(f"Missing script: {script}")
+    for page in ("seats/opencode.md", "seats/copilot.md", "references/routing.md", "references/routing-samples.md"):
+        if not (root / council / page).is_file():
+            errors.append(f"Missing page: {council}{page}")
     for asset in ("index.html", "glass.css", "mono.woff2", "geist.txt", "sky.png", "dither.png", "hanken400.woff2",
                   "hanken600.woff2", "hanken800.woff2", "hanken.txt", "simple-icons.txt"):
         if not (root / "skills/council/scripts/watch" / asset).is_file():

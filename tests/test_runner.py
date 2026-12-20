@@ -37,6 +37,9 @@ if case == 'timeout':
 if case == 'exit':
     print('Authentication failed', file=sys.stderr)
     sys.exit(7)
+if case == 'exit_quota':
+    print('Error: rate limit exceeded for your plan', file=sys.stderr)
+    sys.exit(7)
 if case == 'empty':
     sys.exit(0)
 if case == 'mutate_plan':
@@ -94,7 +97,7 @@ elif '--no-ask-user' in sys.argv:  # Copilot: JSONL events, the session id we pa
         print(json.dumps({'type':'result','sessionId':sid,'exitCode':1,'usage':{'premiumRequests':0}}))
         sys.exit(1)
     if case != 'incomplete':
-        print(json.dumps({'type':'assistant.message','data':{'content':reply_text(),'model':os.environ.get('FAKE_COPILOT_MODEL','copilot-test'),
+        print(json.dumps({'type':'assistant.message','data':{'content':reply_text(),'model':os.environ.get('FAKE_COPILOT_MODEL', sys.argv[sys.argv.index('--model') + 1] if '--model' in sys.argv else 'copilot-test'),
                                                              'phase':'final_answer'}}))
     print(json.dumps({'type':'result','sessionId':sid,'exitCode':0,'usage':{'premiumRequests':1}}))
 elif '--disable-slash-commands' in sys.argv:  # Antigravity (agy): stream-json events, prompt in a file
@@ -169,6 +172,23 @@ class RunnerTests(unittest.TestCase):
         new = set(self.artifacts.glob("*/result.json")) - old if self.artifacts.exists() else set()
         path = next(iter(new)) if new else None
         return code, json.loads(path.read_text()) if path else None, path, error.getvalue()
+
+    def test_a_completed_review_is_logged(self):
+        code, record, path, _ = self.invoke("claude")
+        self.assertEqual(code, 0, record)
+        lines = [json.loads(x) for x in (self.home / "usage.jsonl").read_text().splitlines()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual((lines[0]["mode"], lines[0]["seat"], lines[0]["ok"]), ("review", record["provider"], True))
+        self.assertEqual((lines[0]["agent"], lines[0]["family"]), (record["agent"], record["family"]))
+        self.assertEqual(lines[0]["run_dir"], str(path.parent))
+
+    def test_a_failing_cli_is_checked_for_quota_on_stderr_but_stderr_is_not_logged(self):
+        code, record, path, _ = self.invoke("claude", case="exit_quota")
+        self.assertEqual(code, 1)
+        (line,) = [json.loads(x) for x in (self.home / "usage.jsonl").read_text().splitlines()]
+        self.assertEqual((line["ok"], line["quota_hit"]), (False, True))
+        self.assertNotIn("rate limit", line["error"])
+        self.assertNotIn("rate limit", json.dumps(line))
 
     def test_host_role_defaults_and_builder_override(self):
         self.assertEqual(runner.resolve_roles("claude")["reviewer"], "codex")
@@ -378,6 +398,24 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("builder", error.lower())
         self.assertFalse((self.repo / "built.py").exists())
         self.assertFalse(self.artifacts.exists() and any(self.artifacts.iterdir()))
+
+    def test_a_runner_build_is_visible_to_busy_writers_while_it_runs_and_not_after(self):
+        seen = []
+        real = runner.execute
+
+        def spy(*args, **kwargs):
+            seen.append(runner.worktrees.busy_writers(self.repo))
+            return real(*args, **kwargs)
+        self.assertEqual(runner.worktrees.busy_writers(self.repo), [])
+        with patch.object(runner, "execute", side_effect=spy):
+            code, record, _, _ = self.invoke(
+                host="codex", mode="build", case="build",
+                extra=("--builder", "codex", "--unreviewed-spec", "--proof", "python -m unittest"))
+        self.assertEqual(code, 0, record)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen[0]), 1, "the build was not registered as writing in the project")
+        self.assertEqual(runner.worktrees.busy_writers(self.repo), [])
+        self.assertFalse((Path(seen[0][0]) / "host.pid").exists())
 
     def test_build_accepts_explicit_provider_matching_builder(self):
         code, record, _, _ = self.invoke(
@@ -734,7 +772,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(seen["spawn"], "0")
         argv = seen["argv"]
         self.assertEqual(sorted(argv[i + 1] for i, x in enumerate(argv) if x == "--deny-tool"),
-                         ["memory", "read(.env)", "read(.env.*)", "shell", "url", "write"])
+                         sorted(["memory", "shell", "write", "url", "read(.env)", "read(.env.*)", "read(*.env)"]))
+        self.assertIn("--available-tools", argv)
         self.assertEqual(argv[argv.index("--max-ai-credits") + 1], "40")
         self.assertEqual(argv[argv.index("--model") + 1], "kimi-pro")
         self.assertEqual(record["session_id"], argv[argv.index("--session-id") + 1])
@@ -782,9 +821,34 @@ class RunnerTests(unittest.TestCase):
             code, record, _, _ = self.invoke_new("cp-kimi")
         self.assertEqual((code, record["status"]), (1, "failed"))
         self.assertIn("family", record["error"])
-        # a model id whose vendor cannot be read is accepted: nothing contradicts the claim
-        code, record, _, _ = self.invoke_new("cp-kimi")
+
+    def test_a_result_from_a_model_with_an_unreadable_vendor_is_accepted_only_if_it_is_the_one_asked_for(self):
+        self.new_seat_agents()
+        config = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        config["agents"]["cp-odd"] = {"seat": "copilot", "family": "kimi", "model": "opaque-x", "roles": ["consult"]}
+        (self.home / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        # Copilot answered with some other model whose vendor cannot be read: nothing says it is the claimed family
+        with patch.dict(os.environ, {"FAKE_COPILOT_MODEL": "copilot-test"}):
+            code, record, _, _ = self.invoke_new("cp-odd")
+        self.assertEqual((code, record["status"]), (1, "failed"))
+        self.assertIn("cannot be tied to the kimi family", record["error"])
+        # the same opaque id the agent was asked to run is what it was checked against
+        code, record, _, _ = self.invoke_new("cp-odd")
         self.assertEqual((code, record["status"]), (0, "completed"))
+
+    def test_the_retry_runs_inside_the_same_timeout_budget(self):
+        self.new_seat_agents()
+        timeouts = []
+        real = runner.execute
+
+        def spy(argv, prompt, repo, run_dir, timeout, **kw):
+            timeouts.append(timeout)
+            return real(argv, prompt, repo, run_dir, timeout, **kw)
+        with patch.object(runner, "execute", side_effect=spy):
+            code, record, _, error = self.invoke_new("oc-glm", case="bad_then_good", extra=("--timeout", "100"))
+        self.assertEqual((code, record.get("retried")), (0, True), (record, error))
+        self.assertEqual(timeouts[0], 100)
+        self.assertLessEqual(timeouts[1], 99)
 
     def test_a_reply_without_a_valid_review_gets_one_retry_in_the_same_session(self):
         self.new_seat_agents()
@@ -1138,8 +1202,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(set(report["seats"]), set(runner.PROVIDERS))
         self.assertTrue(all(seat["installed"] and seat["version"] == "fake-cli 1.0"
                             for seat in report["seats"].values()))
-        # Copilot and OpenCode have no reliable local sign-in check: unknown, not a guess.
-        # (`opencode auth list` exits 0 with no credentials at all.)
+        # Copilot has no cheap local sign-in check, and `opencode auth list` exits 0 whether or not anything
+        # is configured (and a free model needs no login): unknown, not a guess.
         self.assertTrue(all(seat["signed_in"] for name, seat in report["seats"].items()
                             if name not in ("copilot", "opencode")))
         self.assertIsNone(report["seats"]["copilot"]["signed_in"])
@@ -1319,6 +1383,38 @@ class AgentRoleTests(unittest.TestCase):
             runner.resolve_roles("claude", builder="agy-pro", config=self.CONFIG)
 
 
+class RetryBudgetTests(unittest.TestCase):
+    def test_the_retry_gets_what_is_left_of_the_timeout_not_a_second_full_one(self):
+        self.assertEqual(runner.retry_budget(1500, 400.4), 1099)
+        self.assertEqual(runner.retry_budget(600, 0), 600)
+        with self.assertRaisesRegex(runner.RunError, "no time left"):
+            runner.retry_budget(600, 590)
+        with self.assertRaises(runner.RunError):
+            runner.retry_budget(600, 900)
+
+
+class NewSeatReplyTests(unittest.TestCase):
+    def reply(self, text):
+        event = {"type": "text", "sessionID": "ses_abc123", "part": {"id": "p1", "type": "text", "text": text}}
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "stdout.txt").write_text(json.dumps(event) + "\n", encoding="utf-8")
+            return runner.parse_result("opencode", "review", Path(tmp))
+
+    def test_a_deeply_nested_reply_is_a_retryable_invalid_review_not_a_crash(self):
+        for text in ('{"a":' + "[" * 100000, "{" * 200000):
+            with self.subTest(text=text[:12]), self.assertRaises(runner.InvalidReview) as caught:
+                self.reply(text)
+            self.assertEqual(caught.exception.session, "ses_abc123")
+
+    def test_a_quoted_review_next_to_the_real_one_is_refused_as_ambiguous(self):
+        good = {"verdict": "APPROVED", "summary": "ok", "findings": [], "coverage": ["a.py"], "limitations": []}
+        other = dict(good, summary="quoted from the repo")
+        got = self.reply(json.dumps(good))
+        self.assertEqual(got["response"]["verdict"], "APPROVED")
+        with self.assertRaises(runner.InvalidReview):
+            self.reply(json.dumps(other) + "\n" + json.dumps(good))
+
+
 class NewSeatRoleTests(unittest.TestCase):
     """OpenCode and Copilot run many families: only a named agent with a known family can take a role."""
     CONFIG = {"seats": ["claude", "codex", "gemini", "opencode", "copilot"], "agents": {
@@ -1410,6 +1506,64 @@ class AgentSetupTests(unittest.TestCase):
         self.assertIn("seat must be one of", report["skipped"]["broken"])
         self.assertIn("family", report["skipped"]["liar"])
 
+    def test_agents_show_today_and_drop_an_agent_whose_quota_ran_out(self):
+        (Path(self.temp.name) / "config.json").write_text(json.dumps({"agents": {
+            "codex-fast": {"seat": "codex"}, "agy-pro": {"seat": "gemini"}}}), encoding="utf-8")
+        runner.usage.record({"agent": "codex-fast", "seat": "codex", "ok": True, "seconds": 3})
+        runner.usage.record({"agent": "codex-fast", "seat": "codex", "ok": False, "error": "429 rate limit"})
+        report = json.loads(self.main("agents")[1])
+        fast, pro = report["agents"]["codex-fast"], report["agents"]["agy-pro"]
+        self.assertEqual((fast["today"]["calls"], fast["today"]["quota_hit"], fast["available"]), (2, True, False))
+        self.assertEqual((pro["today"], pro["available"]), ({}, True))
+        self.assertEqual(report["seats_today"]["codex"], {})        # the agent's calls are not the bare seat's
+        self.assertEqual(set(report["seats_today"]), {"claude", "codex", "gemini", "opencode", "copilot"})
+
+    def configure_agents(self, **agents):
+        (Path(self.temp.name) / "config.json").write_text(json.dumps({"agents": agents}), encoding="utf-8")
+
+    def available(self):
+        report = json.loads(self.main("agents")[1])
+        return {n: a["available"] for n, a in report["agents"].items()}, report
+
+    def test_quota_is_per_account_for_codex_so_a_sibling_agent_is_unavailable_too(self):
+        self.configure_agents(**{"codex-fast": {"seat": "codex"}, "codex-deep": {"seat": "codex"},
+                                 "agy-pro": {"seat": "gemini"}})
+        runner.usage.record({"agent": "codex-fast", "seat": "codex", "ok": False, "error": "429 too many requests"})
+        got, report = self.available()
+        self.assertEqual(got, {"codex-fast": False, "codex-deep": False, "agy-pro": True})
+        self.assertEqual(report["seat_quota_hit"], {"claude": False, "codex": True, "gemini": False,
+                                                    "opencode": False, "copilot": False})
+
+    def test_quota_is_per_account_for_opencode_even_across_model_families(self):
+        self.configure_agents(**{"oc-gpt": {"seat": "opencode", "model": "openrouter/openai/gpt-6"},
+                                 "oc-glm": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"},
+                                 "codex-fast": {"seat": "codex"}})
+        runner.usage.record({"agent": "oc-glm", "seat": "opencode", "ok": False, "error": "429 rate limit"})
+        got, report = self.available()
+        self.assertEqual(got, {"oc-gpt": False, "oc-glm": False, "codex-fast": True})
+        self.assertTrue(report["seat_quota_hit"]["opencode"])
+
+    def test_a_quota_hit_on_the_bare_seat_makes_its_agents_unavailable(self):
+        self.configure_agents(**{"codex-fast": {"seat": "codex"}})
+        runner.usage.record({"agent": None, "seat": "codex", "ok": False, "error": "usage limit reached"})
+        self.assertEqual(self.available()[0], {"codex-fast": False})
+
+    def test_claude_limits_are_per_model_so_only_the_agents_own_hit_counts(self):
+        self.configure_agents(opus={"seat": "claude", "model": "opus"}, haiku={"seat": "claude", "model": "haiku"})
+        runner.usage.record({"agent": "opus", "seat": "claude", "ok": False, "error": "usage limit reached"})
+        self.assertEqual(self.available()[0], {"opus": False, "haiku": True})
+
+    def test_a_later_good_call_makes_the_agent_available_again(self):
+        self.configure_agents(**{"codex-fast": {"seat": "codex"}, "codex-deep": {"seat": "codex"}})
+        runner.usage.record({"agent": "codex-fast", "seat": "codex", "ok": False, "error": "429 too many requests"})
+        runner.usage.record({"agent": "codex-fast", "seat": "codex", "ok": True})
+        self.assertEqual(self.available()[0], {"codex-fast": True, "codex-deep": True})
+
+    def test_a_bare_seat_call_with_a_quota_hit_shows_under_seats_today(self):
+        runner.usage.record({"agent": None, "seat": "gemini", "ok": False, "error": "quota exceeded"})
+        report = json.loads(self.main("agents")[1])
+        self.assertTrue(report["seats_today"]["gemini"]["quota_hit"])
+
     def test_names_are_lowercased(self):
         self.assertEqual(self.main("setup", "--host", "claude", "--add-agent", "Opus-X", "--seat", "codex",
                                    "--roles", "consult")[0], 0)
@@ -1439,6 +1593,135 @@ class AgentSetupTests(unittest.TestCase):
         code, out = self.main("setup", "--host", "claude", "--add-agent", "opus", "--seat", "claude")
         self.assertEqual((code, self.stderr), (0, ""))
         self.assertNotIn("warnings", json.loads(out))
+
+    def test_delegate_workspace_is_saved_alone_and_keeps_the_rest_of_the_setup(self):
+        config = Path(self.temp.name) / "config.json"
+        original = {"version": 1, "seats": ["claude", "codex"], "default_guest": {"claude": "codex"},
+                    "build_connectors": True}
+        config.write_text(json.dumps(original), encoding="utf-8")
+        code, out = self.main("setup", "--host", "claude", "--delegate-workspace", "same")
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(json.loads(out), {**original, "delegate_workspace": "same"})
+        self.assertEqual(json.loads(config.read_text(encoding="utf-8")), {**original, "delegate_workspace": "same"})
+        self.assertEqual(self.main("setup", "--host", "claude", "--delegate-workspace", "worktree")[0], 0)
+        self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["delegate_workspace"], "worktree")
+
+    def test_delegate_workspace_refuses_other_values_and_other_modes(self):
+        with self.assertRaises(SystemExit):
+            self.main("setup", "--host", "claude", "--delegate-workspace", "elsewhere")
+        code, _ = self.main("seats", "--host", "claude", "--delegate-workspace", "same")
+        self.assertEqual(code, 1)
+        self.assertIn("setup", self.stderr)
+        code, _ = self.main("setup", "--host", "claude", "--add-agent", "a", "--seat", "codex",
+                            "--delegate-workspace", "same")
+        self.assertEqual(code, 1)
+        self.assertFalse((Path(self.temp.name) / "config.json").exists())
+
+    def make_repo_with_worktree(self):
+        isolate = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        isolate.start()
+        self.addCleanup(isolate.stop)
+        repo = Path(self.temp.name).resolve() / "proj"
+        repo.mkdir()
+        ident = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
+        for args in (("init", "-q", "-b", "main"), (*ident, "commit", "-q", "--allow-empty", "-m", "base")):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        wt = runner.worktrees.create(repo, agent="x", label="y")
+        return repo, wt
+
+    def test_worktrees_lists_and_prunes_only_on_yes(self):
+        repo, wt = self.make_repo_with_worktree()
+        code, out = self.main("worktrees", "--repo", str(repo))
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual([w["path"] for w in json.loads(out)["worktrees"]], [wt["path"]])
+        code, out = self.main("worktrees", "--repo", str(repo), "--prune")
+        self.assertEqual(code, 0, self.stderr)
+        report = json.loads(out)
+        self.assertEqual((report["would_remove"], report["removed"], report["failed"]), ([wt["path"]], [], []))
+        self.assertTrue(Path(wt["path"]).is_dir())
+        code, out = self.main("worktrees", "--repo", str(repo), "--prune", "--yes")
+        self.assertEqual(json.loads(out)["removed"], [wt["path"]])
+        self.assertFalse(Path(wt["path"]).exists())
+
+    def test_worktrees_yes_without_prune_is_an_error_and_removes_nothing(self):
+        repo, wt = self.make_repo_with_worktree()
+        code, out = self.main("worktrees", "--repo", str(repo), "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("--prune", self.stderr)
+        self.assertEqual(out, "")
+        self.assertTrue(Path(wt["path"]).is_dir())
+        code, _ = self.main("seats", "--host", "claude", "--prune")
+        self.assertEqual(code, 1)
+
+    def test_worktrees_prune_prints_what_it_left_alone_and_why(self):
+        repo, wt = self.make_repo_with_worktree()
+        subprocess.run(["git", "worktree", "lock", wt["path"]], cwd=repo, check=True, capture_output=True)
+        code, out = self.main("worktrees", "--repo", str(repo), "--prune", "--yes")
+        self.assertEqual(code, 0, self.stderr)
+        report = json.loads(out)
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(report["skipped"], [{"path": wt["path"], "reason": "locked"}])
+
+    def test_a_run_against_a_council_worktree_is_refused_before_any_git_runs_there(self):
+        repo, wt = self.make_repo_with_worktree()
+        plan = Path(self.temp.name) / "plan.md"
+        plan.write_text("# plan\n", encoding="utf-8")
+        real = subprocess.run
+        seen = []
+
+        def spy(argv, *a, **k):
+            seen.append(str(k.get("cwd")))
+            return real(argv, *a, **k)
+
+        for mode in ("inspect", "review", "build", "check"):
+            with self.subTest(mode=mode), patch.object(runner.subprocess, "run", side_effect=spy):
+                seen.clear()
+                code, _ = self.main(mode, "--host", "claude", "--repo", wt["path"], "--plan", str(plan),
+                                    "--base", wt["base"])
+                self.assertEqual(code, 1)
+                self.assertIn("council worktree", self.stderr)
+                self.assertEqual([c for c in seen if Path(c).resolve().is_relative_to(Path(wt["path"]).resolve())], [])
+        with patch.object(runner, "cli_prefix", side_effect=runner.RunError("no CLI in this test")):
+            self.main("inspect", "--host", "claude", "--repo", str(repo), "--plan", str(plan), "--base", wt["base"])
+        self.assertNotIn("council worktree", self.stderr)       # the project itself is not refused
+
+    def test_the_builder_of_a_council_worktree_never_inspects_it(self):
+        repo, _ = self.make_repo_with_worktree()
+        (Path(self.temp.name) / "config.json").write_text(json.dumps({"agents": {
+            "oc-coder": {"seat": "opencode", "model": "openrouter/qwen/qwen4-max", "roles": ["consult", "build"]},
+            "oc-other": {"seat": "opencode", "model": "openrouter/z-ai/glm-5.4"}}}), encoding="utf-8")
+        built = runner.worktrees.create(repo, agent="oc-coder", label="feature", family="qwen")
+        plan = Path(self.temp.name) / "plan.md"
+        plan.write_text("# plan\n", encoding="utf-8")
+        flags = ("--host", "claude", "--repo", str(repo), "--plan", str(plan), "--base", built["base"])
+        with patch.object(runner, "cli_prefix", side_effect=runner.RunError("no CLI in this test")):
+            # no --builder: the builder is the agent recorded for the worktree, not the host
+            code, _ = self.main("inspect", "--inspector", "oc-coder", *flags)
+            self.assertEqual(code, 1)
+            self.assertIn("builder", self.stderr)
+            self.assertNotIn("no CLI", self.stderr)
+            # naming another builder does not hide who wrote the worktree
+            code, _ = self.main("inspect", "--builder", "claude", "--inspector", "oc-coder", *flags)
+            self.assertEqual(code, 1)
+            self.assertNotIn("no CLI", self.stderr)
+            # another family may inspect it, and a base nobody built on is not touched
+            code, out = self.main("inspect", "--inspector", "oc-other", "--model", "openrouter/z-ai/glm-5.4", *flags)
+            self.assertIn("no CLI", out)        # it got as far as starting the guest
+
+    def test_the_marker_names_who_built_the_worktree(self):
+        repo, _ = self.make_repo_with_worktree()
+        built = runner.worktrees.create(repo, agent="oc-coder", label="feature", family="qwen")
+        self.assertEqual((built["agent"], built["family"]), ("oc-coder", "qwen"))
+        found = runner.worktrees.builders_at(repo, built["base"])
+        self.assertIn(("oc-coder", "qwen"), [(b["agent"], b["family"]) for b in found])
+        self.assertEqual(runner.worktrees.builders_at(repo, "0" * 40), [])
+
+    def test_worktrees_outside_a_repository_is_a_plain_error(self):
+        plain = Path(self.temp.name) / "plain"
+        plain.mkdir()
+        code, _ = self.main("worktrees", "--repo", str(plain))
+        self.assertEqual(code, 1)
+        self.assertIn("claudex-loop:", self.stderr)
 
     def test_bad_agent_changes_nothing(self):
         code, _ = self.main("setup", "--host", "claude", "--add-agent", "Bad Name", "--seat", "codex")
